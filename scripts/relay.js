@@ -11,6 +11,7 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const http = require('node:http');
@@ -34,15 +35,21 @@ const {
   makeTitle,
   shortModel,
   isGeminiBridgeProvider,
-  parseMonthlyQuota,
+  parseQuotaWindows,
   daysUntil,
-  isLowMonthlyQuota,
-  coderChainFor,
+  pruneSnapshots,
+  computeBurnRate,
+  quotaZone,
+  coderChainForZone,
   freeModelsFromList,
   orderFreeFallbacks,
   buildCoderAttempts,
   isFreeUsageLimitError,
   freePool,
+  parseOpencodeStatsUsage,
+  isPoolExhaustedToday,
+  recordPoolExhausted,
+  shouldSoftGuardPool,
   bridgeStatusUrl,
   hasEnterpriseTab,
   formatTimestamp,
@@ -337,16 +344,134 @@ async function resolveFreeFallbacks(opts) {
   }
 }
 
-// Best-effort OpenCode Go monthly quota for the quota-aware coder chain.
-// RELAY_OPENCODE_GO_USAGE_JSON supplies raw paseo usage --json output instead
-// of running the CLI (for tests). Never fails the run.
-async function resolveMonthlyQuota(cwd) {
+// Best-effort OpenCode Go monthly and weekly quota for the adaptive coder
+// chain. RELAY_OPENCODE_GO_USAGE_JSON supplies raw paseo usage --json output
+// instead of running the CLI (for tests). Never fails the run.
+async function resolveQuota(cwd) {
   try {
     const override = process.env.RELAY_OPENCODE_GO_USAGE_JSON;
     const raw = override !== undefined && override !== null && override !== ''
       ? override
       : await paseo(['usage', '--json'], { cwd });
-    return parseMonthlyQuota(raw);
+    return parseQuotaWindows(raw);
+  } catch {
+    return null;
+  }
+}
+
+// Local snapshot history of monthly remainingPct, used for the 7-day burn
+// rate. RELAY_USAGE_STATE_FILE overrides the default path.
+function usageStateFilePath() {
+  const override = process.env.RELAY_USAGE_STATE_FILE;
+  if (override && override.trim()) return override;
+  return path.join(os.homedir(), '.cache', 'relay', 'opencode-go-usage.json');
+}
+
+function loadUsageSnapshots(file) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8').trim();
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && Array.isArray(parsed.snapshots)) return parsed.snapshots;
+      if (parsed && Array.isArray(parsed.history)) return parsed.history;
+      return [];
+    } catch {
+      const out = [];
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) out.push(...parsed);
+          else if (parsed && typeof parsed === 'object') out.push(parsed);
+        } catch {
+          // ignore corrupt lines
+        }
+      }
+      return out;
+    }
+  } catch {
+    return [];
+  }
+}
+
+function writeUsageSnapshots(file, snapshots) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${JSON.stringify(snapshots, null, 2)}\n`);
+  } catch {
+    // best effort only
+  }
+}
+
+// Persisted free-pool exhaustion and calibration. RELAY_FREE_STATE_FILE
+// overrides the default path.
+function freeStateFilePath() {
+  const override = process.env.RELAY_FREE_STATE_FILE;
+  if (override && override.trim()) return override;
+  return path.join(os.homedir(), '.cache', 'relay', 'opencode-free-state.json');
+}
+
+function emptyFreeState() {
+  return { exhaustedPools: {}, calibration: {} };
+}
+
+function loadFreeState(file) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8').trim();
+    if (!raw) return emptyFreeState();
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return emptyFreeState();
+    return {
+      ...parsed,
+      exhaustedPools: parsed.exhaustedPools && typeof parsed.exhaustedPools === 'object'
+        ? parsed.exhaustedPools
+        : {},
+      calibration: parsed.calibration && typeof parsed.calibration === 'object'
+        ? parsed.calibration
+        : {}
+    };
+  } catch {
+    return emptyFreeState();
+  }
+}
+
+function writeFreeState(file, state) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
+  } catch {
+    // best effort only
+  }
+}
+
+function envPositiveNumber(name) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+// Per-pool usage from `opencode stats --days 0 --models --cost --json`, used
+// by the soft guard. RELAY_OPENCODE_STATS_JSON supplies raw output instead of
+// running the CLI; empty or {} disables the lookup. Never fails the run.
+async function resolveFreeStatsUsage() {
+  try {
+    const override = process.env.RELAY_OPENCODE_STATS_JSON;
+    if (override !== undefined && override !== null) {
+      const trimmed = String(override).trim();
+      if (!trimmed || trimmed === '{}') return null;
+      return parseOpencodeStatsUsage(trimmed);
+    }
+    const bin = process.env.OPENCODE_BIN || 'opencode';
+    const { stdout } = await execFileAsync(
+      bin,
+      ['stats', '--days', '0', '--models', '--cost', '--json'],
+      { timeout: 15000, maxBuffer: 10 * 1024 * 1024 }
+    );
+    return parseOpencodeStatsUsage(stdout);
   } catch {
     return null;
   }
@@ -471,21 +596,39 @@ async function main(argv) {
 
   // 4. Code.
   if (!opts.coderExplicit && !opts.coderFallbackExplicit) {
-    const quota = await resolveMonthlyQuota(cwd);
-    if (quota) {
-      const days = daysUntil(quota.resetsAt, now);
-      const perDay = days > 0 ? quota.remainingPct / days : null;
-      const low = isLowMonthlyQuota(quota, now);
-      console.log(
-        `[2/4] OpenCode Go monthly quota: ${quota.remainingPct.toFixed(1)}% remaining, ` +
-        `${days.toFixed(2)} day(s) until reset` +
-        (perDay === null ? '' : `, ${perDay.toFixed(2)}%/day`) +
-        ` -> ${low ? 'below 3, free-first chain' : '3 or more, time-based chain'}`
-      );
-    } else {
-      console.log('[2/4] OpenCode Go monthly quota unavailable; using time-based chain');
+    let zone = 'green';
+    try {
+      const resolved = await resolveQuota(cwd);
+      const monthly = resolved ? resolved.monthly : null;
+      const weekly = resolved ? resolved.weekly : null;
+      let burnRate = null;
+      if (monthly) {
+        const stateFile = usageStateFilePath();
+        const history = pruneSnapshots(loadUsageSnapshots(stateFile), now);
+        const snapshots = history.concat([
+          { at: now.toISOString(), remainingPct: monthly.remainingPct }
+        ]);
+        writeUsageSnapshots(stateFile, snapshots);
+        burnRate = computeBurnRate(snapshots, now);
+        zone = quotaZone({ quota: monthly, weekly, burnRate, now });
+        const days = daysUntil(monthly.resetsAt, now);
+        const perDay = days > 0 ? monthly.remainingPct / days : null;
+        const parts = [
+          `[2/4] OpenCode Go monthly quota: ${monthly.remainingPct.toFixed(1)}% remaining`,
+          `${days.toFixed(2)} day(s) until reset`
+        ];
+        if (perDay !== null) parts.push(`${perDay.toFixed(2)}%/day`);
+        parts.push(`burn rate ${burnRate === null ? 'none' : `${burnRate.toFixed(2)}%/day`}`);
+        parts.push(`weekly ${weekly ? `${weekly.remainingPct.toFixed(1)}% remaining` : 'unavailable'}`);
+        console.log(`${parts.join(', ')} -> ${zone} chain`);
+      } else {
+        console.log('[2/4] OpenCode Go monthly quota unavailable; using time-based chain');
+      }
+    } catch (err) {
+      console.log(`[2/4] OpenCode Go quota check failed (${err && err.message ? err.message : err}); using time-based chain`);
+      zone = 'green';
     }
-    const chain = coderChainFor({ now, quota });
+    const chain = coderChainForZone({ now, zone });
     opts.coder = chain.coder;
     opts.coderFallback = chain.fallbacks.length ? chain.fallbacks[0] : null;
     opts.coderFallbacks = [...chain.fallbacks];
@@ -523,6 +666,37 @@ async function main(argv) {
   let coder = null;
   const failures = [];
   const exhaustedPools = new Set();
+
+  // Free pool state for this UTC day: a pool exhausted earlier today (or
+  // soft-guarded from opencode stats) is skipped from the start. The state
+  // file is only written after a real free usage limit error in this run.
+  const freeStateFile = freeStateFilePath();
+  let freeState = loadFreeState(freeStateFile);
+  const statsUsage = await resolveFreeStatsUsage();
+  const freeStepLimitOverride = envPositiveNumber('RELAY_FREE_STEP_LIMIT');
+  const freeTokenLimitOverride = envPositiveNumber('RELAY_FREE_TOKEN_LIMIT');
+  for (const pool of ['opencode', 'opencode-go']) {
+    if (isPoolExhaustedToday(freeState, pool, now)) {
+      exhaustedPools.add(pool);
+      console.error(`[2/4] ${pool} free pool exhausted until 00:00 UTC (07:00 Bangkok); skipping its free models`);
+      continue;
+    }
+    const guard = shouldSoftGuardPool({
+      pool,
+      usage: statsUsage ? statsUsage[pool] : null,
+      freeState,
+      stepLimitOverride: freeStepLimitOverride,
+      tokenLimitOverride: freeTokenLimitOverride
+    });
+    if (guard.guarded) {
+      exhaustedPools.add(pool);
+      console.error(
+        `[2/4] ${pool} free pool soft guard: ${guard.metric} ${guard.used} >= ${guard.threshold} ` +
+        `(limit ${guard.limit}); skipping its free models`
+      );
+    }
+  }
+
   let index = 0;
   for (;;) {
     if (index >= attempts.length) {
@@ -560,7 +734,11 @@ async function main(argv) {
       endCodeProgress();
       failures.push({ provider, error: err });
       console.error(`relay: coding with ${provider} failed: ${err.message}`);
-      if (isFreeUsageLimitError(err.message) && pool) exhaustedPools.add(pool);
+      if (isFreeUsageLimitError(err.message) && pool) {
+        exhaustedPools.add(pool);
+        freeState = recordPoolExhausted(freeState, pool, { now, usage: statsUsage && statsUsage[pool] });
+        writeFreeState(freeStateFile, freeState);
+      }
       if (index < attempts.length) {
         const next = attempts[index];
         console.log(`[2/4] retrying coding with fallback ${shortModel(next)} (${next})…`);

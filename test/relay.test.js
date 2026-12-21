@@ -10,6 +10,9 @@ const { spawn, execFileSync } = require('node:child_process');
 
 const {
   DEFAULT_CODER_FREE_FALLBACKS,
+  WEEKLY_LOW_REMAINING_PCT,
+  ZONE_GREEN_FACTOR,
+  FREE_SOFT_GUARD_RATIO,
   parseArgs,
   stripMarkers,
   extractPlan,
@@ -20,15 +23,26 @@ const {
   isGeminiBridgeProvider,
   isDeepSeekPeakTime,
   coderChainForTime,
+  parseQuotaWindows,
   parseMonthlyQuota,
   daysUntil,
   isLowMonthlyQuota,
+  pruneSnapshots,
+  computeBurnRate,
+  quotaZone,
+  coderChainForZone,
   coderChainFor,
+  isExcludedFreeModel,
   freeModelsFromList,
   orderFreeFallbacks,
   buildCoderAttempts,
   isFreeUsageLimitError,
   freePool,
+  utcDateKey,
+  parseOpencodeStatsUsage,
+  isPoolExhaustedToday,
+  recordPoolExhausted,
+  shouldSoftGuardPool,
   bridgeStatusUrl,
   formatTimestamp,
   makeTitle,
@@ -46,8 +60,17 @@ const RELAY_SCRIPT = path.join(__dirname, '..', 'scripts', 'relay.js');
 const OFF_PEAK_NOW = new Date('2026-12-21T00:30:00Z');
 const PEAK_NOW = new Date('2026-12-21T02:00:00Z');
 const QUOTA_RESET_20D_AFTER_DEFAULT_NOW = '2027-01-10T00:30:00Z';
+const DEEPSEEK_FREE = 'opencode/opencode/deepseek-v4.1-flash-free';
+const EMBER_FREE = 'opencode/opencode/muse-ember-1.1-free';
+const DEEPSEEK_GO = 'opencode/opencode-go/deepseek-v4.1-flash';
+const EMBER_GO = 'opencode/opencode-go/muse-ember-1.1';
+const SUBQ_GO = 'opencode/opencode-go/subq-savant-1.4-free';
 
-function monthlyQuotaFixture(remainingPct, resetsAt = QUOTA_RESET_20D_AFTER_DEFAULT_NOW) {
+function monthlyQuotaFixture(
+  remainingPct,
+  resetsAt = QUOTA_RESET_20D_AFTER_DEFAULT_NOW,
+  weekly = { remainingPct: 53.56, resetsAt: '2026-12-21T00:00:00.000Z' }
+) {
   return [
     { sourceId: 'claude', report: { windows: [] } },
     {
@@ -55,12 +78,17 @@ function monthlyQuotaFixture(remainingPct, resetsAt = QUOTA_RESET_20D_AFTER_DEFA
       report: {
         windows: [
           { id: 'rolling', remainingPct: 90.28, resetsAt: '2026-12-21T10:38:12.000Z' },
-          { id: 'weekly', remainingPct: 53.56, resetsAt: '2026-12-21T00:00:00.000Z' },
+          { id: 'weekly', remainingPct: weekly.remainingPct, resetsAt: weekly.resetsAt },
           { id: 'monthly', remainingPct, resetsAt }
         ]
       }
     }
   ];
+}
+
+function seedUsageSnapshots(file, snapshots) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(snapshots));
 }
 
 // --- unit: coder selection by Bangkok time ----------------------------------
@@ -83,20 +111,14 @@ test('isDeepSeekPeakTime: Bangkok peak windows and boundaries from UTC instants'
   }
 });
 
-test('coderChainForTime: off-peak DeepSeek -> SubQ -> Ember, peak SubQ -> Ember -> DeepSeek', () => {
+test('coderChainForTime: Daily Free First then off-peak DeepSeek -> Ember, peak Ember -> DeepSeek', () => {
   assert.deepEqual(coderChainForTime(OFF_PEAK_NOW), {
-    coder: 'opencode/opencode-go/deepseek-v4.1-flash',
-    fallbacks: [
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1'
-    ]
+    coder: DEEPSEEK_FREE,
+    fallbacks: [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
   });
   assert.deepEqual(coderChainForTime(PEAK_NOW), {
-    coder: 'opencode/opencode-go/subq-savant-1.4-free',
-    fallbacks: [
-      'opencode/opencode-go/muse-ember-1.1',
-      'opencode/opencode-go/deepseek-v4.1-flash'
-    ]
+    coder: DEEPSEEK_FREE,
+    fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
   });
 });
 
@@ -137,39 +159,182 @@ test('isLowMonthlyQuota: strictly below 3 percent per day until resetsAt', () =>
   assert.deepEqual(
     coderChainFor({ now, quota: quota(28) }),
     {
-      coder: 'opencode/opencode-go/subq-savant-1.4-free',
-      fallbacks: ['opencode/opencode-go/muse-ember-1.1', 'opencode/opencode-go/deepseek-v4.1-flash']
+      coder: DEEPSEEK_FREE,
+      fallbacks: [EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]
     }
   );
   assert.deepEqual(coderChainFor({ now, quota: quota(72) }), coderChainForTime(now));
 });
 
+test('parseQuotaWindows: reads monthly and weekly windows from opencode-go entry', () => {
+  const weekly = { remainingPct: 40.5, resetsAt: '2026-12-22T00:00:00.000Z' };
+  const fixture = monthlyQuotaFixture(72, '2027-01-08T08:53:33.000Z', weekly);
+  const expected = {
+    monthly: { remainingPct: 72, resetsAt: '2027-01-08T08:53:33.000Z' },
+    weekly
+  };
+  assert.deepEqual(parseQuotaWindows(fixture), expected);
+  assert.deepEqual(parseQuotaWindows(JSON.stringify(fixture)), expected);
+  assert.deepEqual(parseMonthlyQuota(fixture), expected.monthly);
+  assert.equal(parseQuotaWindows('{not json'), null);
+  assert.equal(parseQuotaWindows([{ sourceId: 'claude', report: { windows: [] } }]), null);
+  assert.equal(parseQuotaWindows(null), null);
+  assert.equal(parseQuotaWindows({}), null);
+
+  const weeklyOnly = [{
+    sourceId: 'opencode-go',
+    report: { windows: [{ id: 'weekly', remainingPct: 50, resetsAt: '2027-01-01T00:00:00Z' }] }
+  }];
+  assert.deepEqual(parseQuotaWindows(weeklyOnly), {
+    monthly: null,
+    weekly: { remainingPct: 50, resetsAt: '2027-01-01T00:00:00Z' }
+  });
+  assert.equal(parseMonthlyQuota(weeklyOnly), null);
+});
+
+test('pruneSnapshots: drops snapshots older than 7 days and ignores corrupt entries', () => {
+  const now = new Date('2026-12-21T00:00:00Z');
+  const at = (days) => new Date(now.getTime() - days * 86400000).toISOString();
+  const old = { at: at(8), remainingPct: 90 };
+  const exactlySeven = { at: at(7), remainingPct: 85 };
+  const three = { at: at(3), remainingPct: 70 };
+  const one = { at: at(1), remainingPct: 60 };
+  const snapshots = [
+    old,
+    null,
+    { at: 'not-a-date', remainingPct: 80 },
+    exactlySeven,
+    three,
+    { at: at(2) },
+    { at: at(2), remainingPct: 'bad' },
+    one
+  ];
+  assert.deepEqual(pruneSnapshots(snapshots, now), [exactlySeven, three, one]);
+  assert.deepEqual(pruneSnapshots(null, now), []);
+});
+
+test('pruneSnapshots: an increase drops snapshots up to and including the last increase', () => {
+  const now = new Date('2026-12-21T00:00:00Z');
+  const at = (days) => new Date(now.getTime() - days * 86400000).toISOString();
+  const a = { at: at(5), remainingPct: 90 };
+  const b = { at: at(4), remainingPct: 80 };
+  const c = { at: at(3), remainingPct: 20 };
+  const d = { at: at(2), remainingPct: 95 };
+  const e = { at: at(1), remainingPct: 94 };
+  assert.deepEqual(pruneSnapshots([a, b, c, d, e], now), [e]);
+
+  const first = { at: at(6), remainingPct: 50 };
+  const firstInc = { at: at(5), remainingPct: 55 };
+  const mid = { at: at(4), remainingPct: 40 };
+  const secondInc = { at: at(3), remainingPct: 45 };
+  const after = { at: at(2), remainingPct: 30 };
+  const latest = { at: at(1), remainingPct: 20 };
+  assert.deepEqual(pruneSnapshots([first, firstInc, mid, secondInc, after, latest], now), [after, latest]);
+});
+
+test('computeBurnRate: null under two points, numeric average drop, zero when flat or rising', () => {
+  const now = new Date('2026-12-21T00:00:00Z');
+  const at = (days) => new Date(now.getTime() - days * 86400000).toISOString();
+  assert.equal(computeBurnRate([], now), null);
+  assert.equal(computeBurnRate([{ at: at(2), remainingPct: 80 }], now), null);
+  assert.equal(computeBurnRate([
+    { at: at(2), remainingPct: 80 },
+    { at: at(2), remainingPct: 75 }
+  ], now), null);
+  assert.equal(computeBurnRate([
+    { at: at(7), remainingPct: 80 },
+    { at: at(3), remainingPct: 70 }
+  ], now), 2.5);
+  assert.equal(computeBurnRate([
+    { at: at(3), remainingPct: 50 },
+    { at: at(1), remainingPct: 50 }
+  ], now), 0);
+  assert.equal(computeBurnRate([
+    { at: at(3), remainingPct: 50 },
+    { at: at(1), remainingPct: 60 }
+  ], now), 0);
+  assert.equal(computeBurnRate([
+    { at: at(9), remainingPct: 99 },
+    { at: at(2), remainingPct: 60 }
+  ], now), null);
+});
+
+test('quotaZone: red/yellow/green boundaries, legacy 3 percent rule, and weekly cap', () => {
+  const now = new Date('2026-12-21T00:00:00Z');
+  const resetsAt = '2026-12-31T00:00:00Z';
+  const quota = (remainingPct) => ({ remainingPct, resetsAt });
+  const weeklyHigh = { remainingPct: 60, resetsAt: '2026-12-28T00:00:00Z' };
+  const burnRate = 2;
+  assert.equal(WEEKLY_LOW_REMAINING_PCT, 25);
+  assert.equal(ZONE_GREEN_FACTOR, 1.5);
+
+  assert.equal(quotaZone({ quota: quota(19.9), weekly: weeklyHigh, burnRate, now }), 'red');
+  assert.equal(quotaZone({ quota: quota(20), weekly: weeklyHigh, burnRate, now }), 'yellow');
+  assert.equal(quotaZone({ quota: quota(29.9), weekly: weeklyHigh, burnRate, now }), 'yellow');
+  assert.equal(quotaZone({ quota: quota(30), weekly: weeklyHigh, burnRate, now }), 'green');
+  assert.equal(quotaZone({ quota: quota(35), weekly: weeklyHigh, burnRate, now }), 'green');
+
+  assert.equal(quotaZone({ quota: quota(29.9), weekly: weeklyHigh, burnRate: null, now }), 'red');
+  assert.equal(quotaZone({ quota: quota(30), weekly: weeklyHigh, burnRate: null, now }), 'green');
+  assert.equal(quotaZone({ quota: null, weekly: { remainingPct: 5, resetsAt: '2026-12-25T00:00:00Z' }, burnRate, now }), 'green');
+
+  assert.equal(quotaZone({
+    quota: quota(90),
+    weekly: { remainingPct: 20, resetsAt: '2026-12-24T00:00:00Z' },
+    burnRate,
+    now
+  }), 'red');
+  assert.equal(quotaZone({
+    quota: quota(90),
+    weekly: { remainingPct: 20, resetsAt: '2026-12-21T12:00:00Z' },
+    burnRate,
+    now
+  }), 'green');
+  assert.equal(quotaZone({
+    quota: quota(90),
+    weekly: { remainingPct: 25, resetsAt: '2026-12-24T00:00:00Z' },
+    burnRate,
+    now
+  }), 'green');
+});
+
+test('coderChainForZone: Daily Free First in every zone, then the zone paid overflow', () => {
+  for (const now of [OFF_PEAK_NOW, PEAK_NOW]) {
+    assert.deepEqual(coderChainForZone({ now, zone: 'red' }), {
+      coder: DEEPSEEK_FREE,
+      fallbacks: [EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]
+    });
+  }
+  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'yellow' }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [EMBER_FREE, DEEPSEEK_GO]
+  });
+  assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'yellow' }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [EMBER_FREE, EMBER_GO]
+  });
+  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green' }), coderChainForTime(OFF_PEAK_NOW));
+  assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green' }), coderChainForTime(PEAK_NOW));
+  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW }), coderChainForTime(OFF_PEAK_NOW));
+});
+
 test('parseArgs: time-dependent defaults for injected off-peak and on-peak instants', () => {
   const off = parseArgs(['do the thing'], OFF_PEAK_NOW);
-  assert.equal(off.coder, 'opencode/opencode-go/deepseek-v4.1-flash');
+  assert.equal(off.coder, DEEPSEEK_FREE);
   assert.equal(off.coderExplicit, false);
-  assert.equal(off.coderFallback, 'opencode/opencode-go/subq-savant-1.4-free');
-  assert.deepEqual(off.coderFallbacks, [
-    'opencode/opencode-go/subq-savant-1.4-free',
-    'opencode/opencode-go/muse-ember-1.1'
-  ]);
+  assert.equal(off.coderFallback, EMBER_FREE);
+  assert.deepEqual(off.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
 
   const peak = parseArgs(['do the thing'], PEAK_NOW);
-  assert.equal(peak.coder, 'opencode/opencode-go/subq-savant-1.4-free');
+  assert.equal(peak.coder, DEEPSEEK_FREE);
   assert.equal(peak.coderExplicit, false);
-  assert.equal(peak.coderFallback, 'opencode/opencode-go/muse-ember-1.1');
-  assert.deepEqual(peak.coderFallbacks, [
-    'opencode/opencode-go/muse-ember-1.1',
-    'opencode/opencode-go/deepseek-v4.1-flash'
-  ]);
+  assert.equal(peak.coderFallback, EMBER_FREE);
+  assert.deepEqual(peak.coderFallbacks, [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]);
 
   const explicitCoder = parseArgs(['do the thing', '--coder', 'opencode/example/model'], PEAK_NOW);
   assert.equal(explicitCoder.coder, 'opencode/example/model');
   assert.equal(explicitCoder.coderExplicit, true);
-  assert.deepEqual(explicitCoder.coderFallbacks, [
-    'opencode/opencode-go/muse-ember-1.1',
-    'opencode/opencode-go/deepseek-v4.1-flash'
-  ]);
+  assert.deepEqual(explicitCoder.coderFallbacks, [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]);
 
   const explicitChain = parseArgs(['do the thing', '--coder-fallbacks', 'opencode/example/a'], PEAK_NOW);
   assert.deepEqual(explicitChain.coderFallbacks, ['opencode/example/a']);
@@ -182,13 +347,10 @@ test('parseArgs defaults', () => {
   const o = parseArgs(['do the thing'], OFF_PEAK_NOW);
   assert.equal(o.task, 'do the thing');
   assert.equal(o.planner, 'opencode/gemini-bridge/gemini-enterprise');
-  assert.equal(o.coder, 'opencode/opencode-go/deepseek-v4.1-flash');
+  assert.equal(o.coder, DEEPSEEK_FREE);
   assert.equal(o.coderExplicit, false);
-  assert.equal(o.coderFallback, 'opencode/opencode-go/subq-savant-1.4-free');
-  assert.deepEqual(o.coderFallbacks, [
-    'opencode/opencode-go/subq-savant-1.4-free',
-    'opencode/opencode-go/muse-ember-1.1'
-  ]);
+  assert.equal(o.coderFallback, EMBER_FREE);
+  assert.deepEqual(o.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
   assert.equal(o.coderFreeFallbacks, 'auto');
   assert.equal(o.bridge, 'http://localhost:8765');
   assert.equal(o.timeout, '15m');
@@ -213,11 +375,8 @@ test('parseArgs joins bare words and accepts flags with = and with values', () =
 });
 
 test('parseArgs: --coder-fallback defaults, custom value, and off/none disabling', () => {
-  assert.equal(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallback, 'opencode/opencode-go/subq-savant-1.4-free');
-  assert.deepEqual(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallbacks, [
-    'opencode/opencode-go/subq-savant-1.4-free',
-    'opencode/opencode-go/muse-ember-1.1'
-  ]);
+  assert.equal(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallback, EMBER_FREE);
+  assert.deepEqual(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
   assert.equal(
     parseArgs(['do the thing', '--coder-fallback', 'opencode/opencode-go/subq-savant-1.4-free'], OFF_PEAK_NOW).coderFallback,
     'opencode/opencode-go/subq-savant-1.4-free'
@@ -296,10 +455,7 @@ test('parseArgs: --coder-free-fallbacks defaults to auto, off/none disables, com
   );
   // only the free list is touched; the configured chain keeps its defaults
   const off = parseArgs(['do the thing', '--coder-free-fallbacks', 'off'], OFF_PEAK_NOW);
-  assert.deepEqual(off.coderFallbacks, [
-    'opencode/opencode-go/subq-savant-1.4-free',
-    'opencode/opencode-go/muse-ember-1.1'
-  ]);
+  assert.deepEqual(off.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
   // and --coder-fallback(s) off leaves the free list on auto
   assert.equal(parseArgs(['do the thing', '--coder-fallbacks', 'off'], OFF_PEAK_NOW).coderFreeFallbacks, 'auto');
 });
@@ -398,7 +554,7 @@ test('freeModelsFromList: keeps -free model lines as Paseo ids, in order, no dup
   const text = [
     'opencode/muse-ember-1.1-free',
     '',
-    'opencode-go/iceman-contributor-free',
+    'opencode-go/subq-savant-1.4-free',
     '   opencode/muse-ember-1.1-free   ',
     'opencode/not-free-model',
     'garbage line',
@@ -407,10 +563,32 @@ test('freeModelsFromList: keeps -free model lines as Paseo ids, in order, no dup
   ].join('\n');
   assert.deepEqual(freeModelsFromList(text), [
     'opencode/opencode/muse-ember-1.1-free',
-    'opencode/opencode-go/iceman-contributor-free'
+    'opencode/opencode-go/subq-savant-1.4-free'
   ]);
   assert.deepEqual(freeModelsFromList(''), []);
   assert.deepEqual(freeModelsFromList(null), []);
+});
+
+test('isExcludedFreeModel / freeModelsFromList: jev, iceman, and nemotron are filtered out', () => {
+  assert.equal(isExcludedFreeModel('opencode/opencode-go/iceman-contributor-free'), true);
+  assert.equal(isExcludedFreeModel('opencode/opencode/iceman-free'), true);
+  assert.equal(isExcludedFreeModel('opencode/opencode/nemotron-3.5-super-vl-free'), true);
+  assert.equal(isExcludedFreeModel('opencode/opencode/NEMOTRON-3.5-lightning-free'), true);
+  assert.equal(isExcludedFreeModel('opencode/opencode/jev-coder-free'), true);
+  assert.equal(isExcludedFreeModel('opencode/opencode/deepseek-v4.1-flash-free'), false);
+  assert.equal(isExcludedFreeModel('opencode/opencode/tidepool-alpha-free'), false);
+  assert.equal(isExcludedFreeModel('opencode/opencode-go/deepseek-v4.1-flash'), false);
+  assert.equal(isExcludedFreeModel(null), false);
+
+  const text = [
+    'opencode/iceman-free',
+    'opencode-go/iceman-contributor-free',
+    'opencode/nemotron-3.5-super-vl-free',
+    'opencode/nemotron-3.5-lightning-free',
+    'opencode/jev-coder-free',
+    'opencode/flint-v1.1-free'
+  ].join('\n');
+  assert.deepEqual(freeModelsFromList(text), ['opencode/opencode/flint-v1.1-free']);
 });
 
 test('orderFreeFallbacks: preferred order first, then remaining discovered', () => {
@@ -421,11 +599,11 @@ test('orderFreeFallbacks: preferred order first, then remaining discovered', () 
   const discovered = [
     'opencode/opencode/muse-ember-1.1-free',
     'opencode/opencode/custom-new-free',
-    'opencode/opencode-go/iceman-contributor-free'
+    'opencode/opencode-go/subq-savant-1.4-free'
   ];
   assert.deepEqual(orderFreeFallbacks(discovered), [
-    'opencode/opencode-go/iceman-contributor-free',
     'opencode/opencode/muse-ember-1.1-free',
+    'opencode/opencode-go/subq-savant-1.4-free',
     'opencode/opencode/custom-new-free'
   ]);
   assert.deepEqual(orderFreeFallbacks(['b', 'a'], ['a']), ['a', 'b']);
@@ -460,6 +638,113 @@ test('freePool extracts the opencode pool of a free provider id', () => {
   assert.equal(freePool('opencode/gemini-bridge/gemini-enterprise'), null);
   assert.equal(freePool('not-a-provider'), null);
   assert.equal(freePool(null), null);
+});
+
+test('utcDateKey: UTC calendar day, not local', () => {
+  assert.equal(utcDateKey(new Date('2026-12-21T00:30:00Z')), '2026-12-21');
+  assert.equal(utcDateKey(new Date('2026-12-21T23:59:59Z')), '2026-12-21');
+  assert.equal(utcDateKey(new Date('2026-12-22T00:00:00Z')), '2026-12-22');
+  assert.equal(utcDateKey('2026-12-21T18:00:00Z'), '2026-12-21');
+  assert.equal(utcDateKey(new Date('invalid')), '');
+});
+
+test('parseOpencodeStatsUsage: sums steps and non-cache tokens per free pool', () => {
+  const fixture = {
+    steps: 500,
+    tokens: { input: 1, output: 1, reasoning: 1 },
+    models: [
+      {
+        model: { id: 'deepseek-v4.1-flash-free', providerID: 'opencode', variant: 'default' },
+        steps: 12,
+        tokens: { input: 800, output: 200, reasoning: 100, cache: { read: 5000, write: 10 } }
+      },
+      { model: { id: 'muse-ember-1.1-free', providerID: 'opencode' }, steps: 8, tokens: { input: 400, output: 100, reasoning: 50 } },
+      { model: { id: 'subq-savant-1.4-free', providerID: 'opencode-go' }, steps: 5, tokens: { input: 100, output: 20, reasoning: 10 } },
+      { model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }, steps: 99, tokens: { input: 9999, output: 9999, reasoning: 9999 } },
+      { model: { id: 'tidepool-alpha-free', providerID: 'other' }, steps: 7, tokens: { input: 1, output: 1, reasoning: 1 } },
+      null
+    ]
+  };
+  const expected = {
+    opencode: { steps: 20, tokens: 1650 },
+    'opencode-go': { steps: 5, tokens: 130 }
+  };
+  assert.deepEqual(parseOpencodeStatsUsage(fixture), expected);
+  assert.deepEqual(parseOpencodeStatsUsage(JSON.stringify(fixture)), expected);
+  assert.deepEqual(parseOpencodeStatsUsage({ models: [] }), {
+    opencode: { steps: 0, tokens: 0 },
+    'opencode-go': { steps: 0, tokens: 0 }
+  });
+  assert.equal(parseOpencodeStatsUsage('{not json'), null);
+  assert.equal(parseOpencodeStatsUsage({}), null);
+  assert.equal(parseOpencodeStatsUsage(null), null);
+});
+
+test('isPoolExhaustedToday: same UTC day only', () => {
+  const state = { exhaustedPools: { opencode: '2026-12-21' } };
+  assert.equal(isPoolExhaustedToday(state, 'opencode', new Date('2026-12-21T20:00:00Z')), true);
+  assert.equal(isPoolExhaustedToday(state, 'opencode', new Date('2026-12-22T00:00:00Z')), false);
+  assert.equal(isPoolExhaustedToday(state, 'opencode-go', new Date('2026-12-21T20:00:00Z')), false);
+  assert.equal(isPoolExhaustedToday(null, 'opencode', new Date('2026-12-21T20:00:00Z')), false);
+  assert.equal(isPoolExhaustedToday({}, 'opencode', new Date('2026-12-21T20:00:00Z')), false);
+});
+
+test('recordPoolExhausted: marks the UTC day, calibrates usage, caps history at 10', () => {
+  const now = new Date('2026-12-21T05:00:00Z');
+  const original = { exhaustedPools: {}, calibration: {} };
+  const first = recordPoolExhausted(original, 'opencode', { now, usage: { steps: 50, tokens: 1200 } });
+  assert.equal(first.exhaustedPools.opencode, '2026-12-21');
+  assert.deepEqual(first.calibration.opencode, { stepLimits: [50], tokenLimits: [1200] });
+  assert.deepEqual(original, { exhaustedPools: {}, calibration: {} }, 'input state not mutated');
+
+  const stepsOnly = recordPoolExhausted(original, 'opencode', { now, usage: { steps: 7, tokens: 0 } });
+  assert.deepEqual(stepsOnly.calibration.opencode, { stepLimits: [7], tokenLimits: [] });
+
+  let state = {
+    exhaustedPools: { 'opencode-go': '2026-12-20' },
+    calibration: { opencode: { stepLimits: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], tokenLimits: [10, 20, 30] } }
+  };
+  state = recordPoolExhausted(state, 'opencode', { now, usage: { steps: 11, tokens: 40 } });
+  assert.equal(state.exhaustedPools.opencode, '2026-12-21');
+  assert.equal(state.exhaustedPools['opencode-go'], '2026-12-20', 'other pools kept');
+  assert.deepEqual(state.calibration.opencode.stepLimits, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  assert.deepEqual(state.calibration.opencode.tokenLimits, [10, 20, 30, 40]);
+
+  const noUsage = recordPoolExhausted(original, 'opencode-go', { now });
+  assert.equal(noUsage.exhaustedPools['opencode-go'], '2026-12-21');
+  assert.deepEqual(noUsage.calibration['opencode-go'], { stepLimits: [], tokenLimits: [] });
+});
+
+test('shouldSoftGuardPool: guards at 80 percent of calibrated or overridden limits', () => {
+  assert.equal(FREE_SOFT_GUARD_RATIO, 0.8);
+  const freeState = { calibration: { opencode: { stepLimits: [10, 20], tokenLimits: [1000] } } };
+  assert.deepEqual(
+    shouldSoftGuardPool({ pool: 'opencode', usage: { steps: 12, tokens: 10 }, freeState }),
+    { guarded: true, metric: 'steps', used: 12, limit: 15, threshold: 12 }
+  );
+  assert.deepEqual(
+    shouldSoftGuardPool({ pool: 'opencode', usage: { steps: 11, tokens: 10 }, freeState }),
+    { guarded: false }
+  );
+  assert.deepEqual(
+    shouldSoftGuardPool({ pool: 'opencode', usage: { steps: 0, tokens: 800 }, freeState }),
+    { guarded: true, metric: 'tokens', used: 800, limit: 1000, threshold: 800 }
+  );
+  assert.deepEqual(
+    shouldSoftGuardPool({ pool: 'opencode', usage: { steps: 5, tokens: 5 }, freeState, stepLimitOverride: 5 }),
+    { guarded: true, metric: 'steps', used: 5, limit: 5, threshold: 4 }
+  );
+  assert.deepEqual(
+    shouldSoftGuardPool({ pool: 'opencode', usage: { steps: 1, tokens: 90 }, freeState, tokenLimitOverride: 100 }),
+    { guarded: true, metric: 'tokens', used: 90, limit: 100, threshold: 80 }
+  );
+  assert.deepEqual(
+    shouldSoftGuardPool({ pool: 'opencode-go', usage: { steps: 1000, tokens: 1000000 }, freeState: {} }),
+    { guarded: false },
+    'no calibration and no override never guards'
+  );
+  assert.deepEqual(shouldSoftGuardPool({}), { guarded: false });
+  assert.deepEqual(shouldSoftGuardPool(), { guarded: false });
 });
 
 test('prompt builders contain the required pieces', () => {
@@ -662,6 +947,9 @@ function runRelay({ args, cwd, fakeBin, callsFile, stateFile, env }) {
         FAKE_PASEO_CALLS: callsFile,
         FAKE_PASEO_STATE: stateFile,
         RELAY_NOW_ISO: '2026-12-21T00:30:00Z',
+        RELAY_USAGE_STATE_FILE: path.join(cwd, 'relay-usage-state.json'),
+        RELAY_FREE_STATE_FILE: path.join(cwd, 'relay-free-state.json'),
+        RELAY_OPENCODE_STATS_JSON: '{}',
         ...(env || {})
       },
       stdio: ['ignore', 'pipe', 'pipe']
@@ -697,7 +985,7 @@ test('integration: --yes full run plans in plan mode, codes in build mode, saves
   assert.ok(plannerRun, 'planner run recorded');
   assert.ok(coderRun, 'coder run recorded');
   assert.equal(plannerRun[plannerRun.indexOf('--provider') + 1], 'opencode/gemini-bridge/gemini-enterprise');
-  assert.equal(coderRun[coderRun.indexOf('--provider') + 1], 'opencode/opencode-go/deepseek-v4.1-flash');
+  assert.equal(coderRun[coderRun.indexOf('--provider') + 1], DEEPSEEK_FREE);
 
   const coderPromptArg = coderRun[coderRun.length - 1];
   assert.match(coderPromptArg, /## Goal\nAdd the implemented file\./);
@@ -718,7 +1006,7 @@ test('integration: --yes full run plans in plan mode, codes in build mode, saves
   assert.match(r.stdout, /paseo attach coder-1/);
 });
 
-test('integration: primary DeepSeek failure retries once with SubQ fallback and completes', async (t) => {
+test('integration: primary DeepSeek Free failure retries once with Ember Free fallback and completes', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -732,14 +1020,14 @@ test('integration: primary DeepSeek failure retries once with SubQ fallback and 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.equal(coderRuns.length, 2, 'primary run plus one fallback retry');
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], 'opencode/opencode-go/deepseek-v4.1-flash');
-  assert.equal(coderRuns[1][coderRuns[1].indexOf('--provider') + 1], 'opencode/opencode-go/subq-savant-1.4-free');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
+  assert.equal(coderRuns[1][coderRuns[1].indexOf('--provider') + 1], EMBER_FREE);
   assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for fallback');
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'fallback coder created implemented.txt');
   assert.match(r.stdout, /coder-1/);
 });
 
-test('integration: first two coder runs fail and Ember completes third in off-peak chain order', async (t) => {
+test('integration: first two coder runs fail and paid DeepSeek completes third in off-peak chain order', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -751,50 +1039,43 @@ test('integration: first two coder runs fail and Ember completes third in off-pe
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 3, 'primary plus SubQ plus Ember');
+  assert.equal(coderRuns.length, 3, 'DeepSeek Free plus Ember Free plus paid DeepSeek');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/deepseek-v4.1-flash',
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1'
-    ]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO]
   );
-  assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for SubQ');
-  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for Ember');
-  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'Ember coder created implemented.txt');
+  assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for Ember Free');
+  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid DeepSeek');
+  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'paid DeepSeek coder created implemented.txt');
   assert.match(r.stdout, /coder-1/);
 });
 
-test('integration: all three coder attempts fail, exit nonzero, output names DeepSeek, SubQ and Ember', async (t) => {
+test('integration: all four configured coder attempts fail, exit nonzero, output names every attempted model', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '3' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4' }
   });
   assert.notEqual(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-  assert.match(r.stdout + r.stderr, /deepseek-v4\.1-flash/);
-  assert.match(r.stdout + r.stderr, /subq-savant-1\.4-free/);
-  assert.match(r.stdout + r.stderr, /muse-ember-1\.1/);
+  assert.match(r.stdout + r.stderr, /deepseek-v4\.1-flash-free/);
+  assert.match(r.stdout + r.stderr, /muse-ember-1\.1-free/);
+  assert.match(r.stdout + r.stderr, /opencode-go\/deepseek-v4\.1-flash/);
+  assert.match(r.stdout + r.stderr, /opencode-go\/muse-ember-1\.1/);
   assert.match(r.stdout + r.stderr, /coding failed/);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 3, 'primary plus both fallbacks attempted');
+  assert.equal(coderRuns.length, 4, 'all four configured chain entries attempted');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/deepseek-v4.1-flash',
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1'
-    ]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
   );
   assert.equal(fs.existsSync(path.join(dir, 'implemented.txt')), false, 'no coder run succeeded');
 });
 
-test('integration: on-peak SubQ failure then Ember failure completes with DeepSeek third', async (t) => {
+test('integration: on-peak free failures then paid Ember completes third', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -809,21 +1090,17 @@ test('integration: on-peak SubQ failure then Ember failure completes with DeepSe
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 3, 'SubQ plus Ember plus DeepSeek');
+  assert.equal(coderRuns.length, 3, 'DeepSeek Free plus Ember Free plus paid Ember');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1',
-      'opencode/opencode-go/deepseek-v4.1-flash'
-    ]
+    [DEEPSEEK_FREE, EMBER_FREE, EMBER_GO]
   );
-  assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for Ember');
-  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for DeepSeek');
-  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'DeepSeek coder created implemented.txt');
+  assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for Ember Free');
+  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid Ember');
+  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'paid Ember coder created implemented.txt');
 });
 
-test('integration: low monthly quota runs SubQ, Ember, then DeepSeek with the free-first chain', async (t) => {
+test('integration: low monthly quota runs the red chain with Daily Free First then SubQ third', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -831,27 +1108,25 @@ test('integration: low monthly quota runs SubQ, Ember, then DeepSeek with the fr
     cwd: dir, fakeBin, callsFile, stateFile,
     env: {
       FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(28)),
+      RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
       FAKE_PASEO_FAIL_CODER_RUNS: '2'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout, /OpenCode Go monthly quota: 28\.0% remaining/);
+  assert.match(r.stdout, /-> red chain/);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 3, 'SubQ plus Ember plus DeepSeek');
+  assert.equal(coderRuns.length, 3, 'DeepSeek Free plus Ember Free plus SubQ');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1',
-      'opencode/opencode-go/deepseek-v4.1-flash'
-    ]
+    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO]
   );
-  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'DeepSeek third created implemented.txt');
+  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'SubQ third created implemented.txt');
 });
 
-test('integration: high monthly quota keeps the time-based chain with DeepSeek first', async (t) => {
+test('integration: high monthly quota keeps the green time-based chain with DeepSeek Free first', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -859,6 +1134,7 @@ test('integration: high monthly quota keeps the time-based chain with DeepSeek f
     cwd: dir, fakeBin, callsFile, stateFile,
     env: {
       FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(72)),
+      RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
       FAKE_PASEO_FAIL_CODER_RUNS: '0'
     }
   });
@@ -868,10 +1144,114 @@ test('integration: high monthly quota keeps the time-based chain with DeepSeek f
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.equal(coderRuns.length, 1);
-  assert.equal(
-    coderRuns[0][coderRuns[0].indexOf('--provider') + 1],
-    'opencode/opencode-go/deepseek-v4.1-flash'
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
+});
+
+test('integration: burn-driven yellow runs Daily Free First then the off-peak paid overflow', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const statePath = path.join(dir, 'relay-usage-state.json');
+  const now = new Date('2026-12-21T00:30:00Z');
+  seedUsageSnapshots(statePath, [
+    { at: new Date(now.getTime() - 4 * 86400000).toISOString(), remainingPct: 70 }
+  ]);
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(60)),
+      RELAY_USAGE_STATE_FILE: statePath,
+      FAKE_PASEO_FAIL_FIRST_CODER_RUN: '1'
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout, /burn rate 2\.50%\/day/);
+  assert.match(r.stdout, /-> yellow chain/);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(coderRuns.length, 2, 'Daily Free First primary plus Ember Free');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [DEEPSEEK_FREE, EMBER_FREE]
   );
+  assert.ok(!calls.some((a) => a.includes(SUBQ_GO)), 'no SubQ in the yellow overflow');
+  assert.ok(!calls.some((a) => a.includes(EMBER_GO)), 'no paid Ember in the off-peak yellow overflow');
+});
+
+test('integration: weekly quota cap forces red and Daily Free First even off-peak', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const statePath = path.join(dir, 'relay-usage-state.json');
+  const weekly = { remainingPct: 20, resetsAt: '2026-12-24T00:30:00Z' };
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(90, QUOTA_RESET_20D_AFTER_DEFAULT_NOW, weekly)),
+      RELAY_USAGE_STATE_FILE: statePath
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout, /weekly 20\.0% remaining/);
+  assert.match(r.stdout, /-> red chain/);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(coderRuns.length, 1);
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
+});
+
+test('integration: green zone with enough quota keeps the off-peak DeepSeek chain and records a snapshot', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const statePath = path.join(dir, 'relay-usage-state.json');
+  const now = new Date('2026-12-21T00:30:00Z');
+  seedUsageSnapshots(statePath, [
+    { at: new Date(now.getTime() - 4 * 86400000).toISOString(), remainingPct: 78 }
+  ]);
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(72)),
+      RELAY_USAGE_STATE_FILE: statePath
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout, /burn rate 1\.50%\/day/);
+  assert.match(r.stdout, /-> green chain/);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(coderRuns.length, 1);
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
+
+  const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  assert.ok(Array.isArray(saved));
+  assert.equal(saved[saved.length - 1].remainingPct, 72);
+  assert.equal(saved[saved.length - 1].at, now.toISOString());
+});
+
+test('integration: default runs without usage data never read or write a state file', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const fakeHome = path.join(dir, 'fake-home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      HOME: fakeHome,
+      RELAY_USAGE_STATE_FILE: '',
+      RELAY_OPENCODE_GO_USAGE_JSON: '',
+      FAKE_PASEO_USAGE_JSON: ''
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout, /OpenCode Go monthly quota unavailable; using time-based chain/);
+  assert.equal(fs.existsSync(path.join(fakeHome, '.cache')), false, 'home state directory not created');
+  assert.equal(fs.existsSync(path.join(dir, 'relay-usage-state.json')), false);
 });
 
 test('integration: low monthly quota keeps an explicit --coder first', async (t) => {
@@ -885,6 +1265,7 @@ test('integration: low monthly quota keeps an explicit --coder first', async (t)
     cwd: dir, fakeBin, callsFile, stateFile,
     env: {
       FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(28)),
+      RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
       FAKE_PASEO_FAIL_CODER_RUNS: '0'
     }
   });
@@ -897,9 +1278,10 @@ test('integration: low monthly quota keeps an explicit --coder first', async (t)
     coderRuns[0][coderRuns[0].indexOf('--provider') + 1],
     'opencode/opencode-go/muse-ember-1.1'
   );
+  assert.equal(fs.existsSync(path.join(dir, 'relay-usage-state.json')), false, 'explicit --coder skips the quota state file');
 });
 
-test('integration: explicit --coder failure falls back to Ember next after its explicit argument', async (t) => {
+test('integration: explicit --coder failure falls back to Ember Free next after its explicit argument', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
 
@@ -916,44 +1298,37 @@ test('integration: explicit --coder failure falls back to Ember next after its e
   assert.equal(coderRuns.length, 2, 'explicit coder plus one fallback retry');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1'
-    ]
+    [SUBQ_GO, EMBER_FREE]
   );
-  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'Ember fallback created implemented.txt');
+  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'Ember Free fallback created implemented.txt');
 });
 
 test('integration: after the configured chain fails, auto-discovered free models are tried in order', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
-  const opencodeBin = makeFakeOpencode(dir, ['opencode/muse-ember-1.1-free', 'opencode-go/iceman-contributor-free']);
+  const opencodeBin = makeFakeOpencode(dir, ['opencode/mimo-v2.6-flash-free', 'opencode-go/iceman-contributor-free']);
 
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '3', OPENCODE_BIN: opencodeBin }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4', OPENCODE_BIN: opencodeBin }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-  assert.match(r.stdout, /configured coders failed; trying 2 free opencode model/);
+  assert.match(r.stdout, /configured coders failed; trying 1 free opencode model/);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/deepseek-v4.1-flash',
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1',
-      'opencode/opencode-go/iceman-contributor-free'
-    ]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/mimo-v2.6-flash-free']
   );
   const providers = coderRuns.map((a) => a[a.indexOf('--provider') + 1]);
   assert.ok(
-    providers.indexOf('opencode/opencode-go/iceman-contributor-free') > providers.indexOf('opencode/opencode-go/muse-ember-1.1'),
-    'free model run comes after Ember'
+    providers.indexOf('opencode/opencode/mimo-v2.6-flash-free') > providers.indexOf(EMBER_GO),
+    'free model run comes after the configured chain'
   );
-  assert.equal(coderRuns[3][coderRuns[3].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for the free model');
+  assert.ok(!providers.includes('opencode/opencode-go/iceman-contributor-free'), 'excluded free model never called');
+  assert.equal(coderRuns[4][coderRuns[4].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for the free model');
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'free coder created implemented.txt');
 });
 
@@ -968,7 +1343,7 @@ test('integration: free usage limit skips the rest of that pool but still tries 
       'opencode/opencode/model-a-free,opencode/opencode/model-b-free,opencode/opencode-go/model-c-free'
     ],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '3', FAKE_PASEO_FREE_LIMIT_CODER_RUN: '4' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4', FAKE_PASEO_FREE_LIMIT_CODER_RUN: '5' }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
 
@@ -976,13 +1351,7 @@ test('integration: free usage limit skips the rest of that pool but still tries 
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/deepseek-v4.1-flash',
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1',
-      'opencode/opencode/model-a-free',
-      'opencode/opencode-go/model-c-free'
-    ]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/model-a-free', 'opencode/opencode-go/model-c-free']
   );
   assert.ok(!calls.some((a) => a.includes('opencode/opencode/model-b-free')), 'same-pool free model skipped, never passed to paseo');
   assert.match(r.stdout + r.stderr, /relay: skipping opencode\/opencode\/model-b-free: opencode free usage limit reached/);
@@ -995,7 +1364,7 @@ test('integration: --coder-free-fallbacks off runs no free model after the confi
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '3' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4' }
   });
   assert.notEqual(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout + r.stderr, /coding failed/);
@@ -1004,13 +1373,9 @@ test('integration: --coder-free-fallbacks off runs no free model after the confi
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/deepseek-v4.1-flash',
-      'opencode/opencode-go/subq-savant-1.4-free',
-      'opencode/opencode-go/muse-ember-1.1'
-    ]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
   );
-  assert.ok(!calls.some((a) => a.includes('iceman-contributor-free')), 'no free model attempted');
+  assert.ok(!calls.some((a) => a.includes('mimo-v2.6-flash-free')), 'no free model attempted');
 });
 
 test('integration: a completed run with lastError counts as failure and moves to the next model', async (t) => {
@@ -1026,18 +1391,15 @@ test('integration: a completed run with lastError counts as failure and moves to
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-  assert.match(r.stdout + r.stderr, /coding with opencode\/opencode-go\/deepseek-v4\.1-flash failed/);
+  assert.match(r.stdout + r.stderr, /coding with opencode\/opencode\/deepseek-v4\.1-flash-free failed/);
   assert.match(r.stdout + r.stderr, /Free usage limit reached \(reported after completion\)/);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 2, 'completed-with-lastError run plus the next model');
+  assert.equal(coderRuns.length, 2, 'completed-with-lastError run plus the next non-exhausted model');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [
-      'opencode/opencode-go/deepseek-v4.1-flash',
-      'opencode/opencode-go/subq-savant-1.4-free'
-    ]
+    [DEEPSEEK_FREE, DEEPSEEK_GO]
   );
 });
 
@@ -1093,6 +1455,134 @@ test('integration: bridge down fails clearly before any paseo run', async (t) =>
   assert.match(r.stderr + r.stdout, /bridge is down|not reachable/i);
   const calls = readCalls(callsFile);
   assert.equal(findRun(calls, 'plan'), undefined, 'planner never called');
+});
+
+test('integration: persisted exhausted opencode pool skips free models same UTC day, retries next UTC day', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const freeStatePath = path.join(dir, 'relay-free-state.json');
+  fs.writeFileSync(freeStatePath, JSON.stringify({
+    exhaustedPools: { opencode: '2026-12-21' },
+    calibration: {}
+  }));
+
+  const sameDay = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile
+  });
+  assert.equal(sameDay.code, 0, `stdout:\n${sameDay.stdout}\nstderr:\n${sameDay.stderr}`);
+  assert.match(sameDay.stdout + sameDay.stderr, /opencode free pool exhausted until 00:00 UTC/);
+  let calls = readCalls(callsFile);
+  let coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(coderRuns.length, 1, 'only the paid overflow coder runs on the exhausted day');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with Paid Go DeepSeek');
+  assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free never called on the exhausted day');
+  assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free never called on the exhausted day');
+
+  fs.rmSync(callsFile, { force: true });
+  fs.rmSync(stateFile, { force: true });
+  fs.rmSync(path.join(dir, 'implemented.txt'), { force: true });
+  const nextDay = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { RELAY_NOW_ISO: '2026-12-22T00:30:00Z' }
+  });
+  assert.equal(nextDay.code, 0, `stdout:\n${nextDay.stdout}\nstderr:\n${nextDay.stderr}`);
+  calls = readCalls(callsFile);
+  coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(coderRuns.length, 1);
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE, 'opencode free retried on the next UTC day');
+});
+
+test('integration: soft guard from opencode stats plus calibrated state skips free pool before any 429', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const freeStatePath = path.join(dir, 'relay-free-state.json');
+  fs.writeFileSync(freeStatePath, JSON.stringify({
+    exhaustedPools: {},
+    calibration: { opencode: { stepLimits: [100], tokenLimits: [] } }
+  }));
+  const stats = JSON.stringify({
+    models: [{
+      model: { id: 'deepseek-v4.1-flash-free', providerID: 'opencode' },
+      steps: 85,
+      tokens: { input: 10, output: 5, reasoning: 0 }
+    }]
+  });
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { RELAY_OPENCODE_STATS_JSON: stats }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout + r.stderr, /opencode free pool soft guard: steps 85 >= 80/);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(coderRuns.length, 1, 'only the paid overflow coder runs when soft-guarded');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with Paid Go DeepSeek');
+  assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free skipped by the soft guard');
+  assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free skipped by the soft guard');
+});
+
+test('integration: soft guard via RELAY_FREE_STEP_LIMIT override skips free pool before any 429', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const stats = JSON.stringify({
+    models: [{
+      model: { id: 'muse-ember-1.1-free', providerID: 'opencode' },
+      steps: 85,
+      tokens: { input: 10, output: 5, reasoning: 0 }
+    }]
+  });
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { RELAY_OPENCODE_STATS_JSON: stats, RELAY_FREE_STEP_LIMIT: '100' }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout + r.stderr, /opencode free pool soft guard: steps 85 >= 80/);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(coderRuns.length, 1);
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with Paid Go DeepSeek');
+  assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free skipped by the step limit override');
+  assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free skipped by the step limit override');
+});
+
+test('integration: Free usage limit reached writes exhaustedPools and calibration to the free state file', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const freeStatePath = path.join(dir, 'relay-free-state.json');
+  const stats = JSON.stringify({
+    models: [{
+      model: { id: 'deepseek-v4.1-flash-free', providerID: 'opencode' },
+      steps: 42,
+      tokens: { input: 1000, output: 200, reasoning: 34 }
+    }]
+  });
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      RELAY_OPENCODE_STATS_JSON: stats,
+      FAKE_PASEO_FREE_LIMIT_CODER_RUN: '1'
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [DEEPSEEK_FREE, DEEPSEEK_GO],
+    'Ember Free skipped after the opencode pool hits its limit'
+  );
+  assert.ok(fs.existsSync(freeStatePath), 'free state file written on the limit error');
+  const saved = JSON.parse(fs.readFileSync(freeStatePath, 'utf8'));
+  assert.equal(saved.exhaustedPools.opencode, '2026-12-21');
+  assert.deepEqual(saved.calibration.opencode, { stepLimits: [42], tokenLimits: [1234] });
 });
 
 test('integration: --help prints usage with examples', async (t) => {
