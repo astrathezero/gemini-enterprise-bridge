@@ -751,7 +751,7 @@ test('prompt builders contain the required pieces', () => {
   const pp = plannerPrompt('add a flag (en español, por favor)');
   assert.match(pp, /```plan/);
   assert.match(pp, /add a flag/);
-  assert.match(pp, /Do not commit/);
+  assert.match(pp, /Only run git commit or git push if explicitly instructed/);
   assert.match(pp, /Files to change/);
   assert.match(pp, /Done when/);
   assert.match(pp, /language of the task/);
@@ -759,9 +759,10 @@ test('prompt builders contain the required pieces', () => {
   const cp = coderPrompt('task one', '## Goal\nG');
   assert.match(cp, /## Goal\nG/);
   assert.match(cp, /Done when/);
-  assert.match(cp, /Do not commit/);
+  assert.match(cp, /Only run git commit or git push if explicitly instructed/);
 
   assert.match(coderFixPrompt('fix it'), /fix it/);
+  assert.match(coderFixPrompt('fix it'), /Only run git commit or git push if explicitly instructed/);
 
   const rp = reviewPrompt({ task: 't', plan: 'p', diffStat: '1 file', diff: 'diff!', testResult: 'exit 0' });
   assert.match(rp, /```verdict|verdict/);
