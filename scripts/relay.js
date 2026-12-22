@@ -23,6 +23,7 @@ const execFileAsync = promisify(execFile);
 
 const {
   USAGE,
+  MONTHLY_RESERVE_PCT,
   DEFAULT_CODER_FREE_FALLBACKS,
   parseArgs,
   extractPlan,
@@ -612,7 +613,8 @@ async function main(argv) {
         burnRate = computeBurnRate(snapshots, now);
         zone = quotaZone({ quota: monthly, weekly, burnRate, now });
         const days = daysUntil(monthly.resetsAt, now);
-        const perDay = days > 0 ? monthly.remainingPct / days : null;
+        const usablePct = Math.max(0, monthly.remainingPct - MONTHLY_RESERVE_PCT);
+        const perDay = days > 0 ? usablePct / days : null;
         const parts = [
           `[2/4] OpenCode Go monthly quota: ${monthly.remainingPct.toFixed(1)}% remaining`,
           `${days.toFixed(2)} day(s) until reset`
@@ -620,6 +622,7 @@ async function main(argv) {
         if (perDay !== null) parts.push(`${perDay.toFixed(2)}%/day`);
         parts.push(`burn rate ${burnRate === null ? 'none' : `${burnRate.toFixed(2)}%/day`}`);
         parts.push(`weekly ${weekly ? `${weekly.remainingPct.toFixed(1)}% remaining` : 'unavailable'}`);
+        parts.push(`${MONTHLY_RESERVE_PCT}% monthly reserve floor kept (usable ${usablePct.toFixed(1)}%)`);
         console.log(`${parts.join(', ')} -> ${zone} chain`);
       } else {
         console.log('[2/4] OpenCode Go monthly quota unavailable; using time-based chain');
