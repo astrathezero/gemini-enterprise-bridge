@@ -50,6 +50,7 @@ const {
   parseOpencodeStatsUsage,
   isPoolExhaustedToday,
   recordPoolExhausted,
+  isModelExhausted,
   shouldSoftGuardPool,
   bridgeStatusUrl,
   hasEnterpriseTab,
@@ -717,9 +718,15 @@ async function main(argv) {
     }
     const provider = attempts[index++];
     const pool = freePool(provider);
-    if (pool && exhaustedPools.has(pool)) {
-      console.error(`relay: skipping ${provider}: ${pool} free usage limit reached`);
-      failures.push({ provider, skipped: true, error: new Error(`${pool} free usage limit reached`) });
+    const modelEntry = freeState.exhaustedModels && freeState.exhaustedModels[provider];
+    const skipReason = pool && exhaustedPools.has(pool)
+      ? `${pool} free usage limit reached`
+      : isModelExhausted(freeState, provider, now)
+        ? `model exhausted${modelEntry && modelEntry.until ? ` until ${modelEntry.until}` : ''}`
+        : null;
+    if (skipReason) {
+      console.error(`relay: skipping ${provider}: ${skipReason}`);
+      failures.push({ provider, skipped: true, error: new Error(skipReason) });
       continue;
     }
     beginCodeProgress(provider);
@@ -739,7 +746,12 @@ async function main(argv) {
       console.error(`relay: coding with ${provider} failed: ${err.message}`);
       if (isFreeUsageLimitError(err.message) && pool) {
         exhaustedPools.add(pool);
-        freeState = recordPoolExhausted(freeState, pool, { now, usage: statsUsage && statsUsage[pool] });
+        freeState = recordPoolExhausted(freeState, pool, {
+          now,
+          usage: statsUsage && statsUsage[pool],
+          provider,
+          reason: err.message
+        });
         writeFreeState(freeStateFile, freeState);
       }
       if (index < attempts.length) {

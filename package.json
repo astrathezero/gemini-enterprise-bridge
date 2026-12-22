@@ -12,6 +12,7 @@
     "usage": "node scripts/usage-report.js",
     "icons": "node scripts/make-pwa-icons.js",
     "relay": "node scripts/relay.js",
+    "free-state": "node scripts/free-state.js",
     "app": "./launch-headless.sh --app",
     "app:login": "./launch-headless.sh --login https://aipass.go.th",
     "app:enterprise": "./launch-headless.sh --app https://aipass.go.th https://vertexaisearch.cloud.google",

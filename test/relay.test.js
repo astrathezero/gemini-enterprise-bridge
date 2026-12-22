@@ -40,9 +40,16 @@ const {
   isFreeUsageLimitError,
   freePool,
   utcDateKey,
+  nextUtcMidnight,
+  formatBangkokTime,
+  parseUntilOption,
   parseOpencodeStatsUsage,
   isPoolExhaustedToday,
   recordPoolExhausted,
+  recordModelExhausted,
+  isModelExhausted,
+  clearFreeExhaustion,
+  activeFreeExhaustions,
   shouldSoftGuardPool,
   bridgeStatusUrl,
   formatTimestamp,
@@ -58,6 +65,7 @@ const {
 } = require('../lib/relay');
 
 const RELAY_SCRIPT = path.join(__dirname, '..', 'scripts', 'relay.js');
+const FREE_STATE_SCRIPT = path.join(__dirname, '..', 'scripts', 'free-state.js');
 const OFF_PEAK_NOW = new Date('2026-12-21T00:30:00Z');
 const PEAK_NOW = new Date('2026-12-21T02:00:00Z');
 const QUOTA_RESET_20D_AFTER_DEFAULT_NOW = '2027-01-10T00:30:00Z';
@@ -742,6 +750,191 @@ test('recordPoolExhausted: marks the UTC day, calibrates usage, caps history at 
   assert.deepEqual(noUsage.calibration['opencode-go'], { stepLimits: [], tokenLimits: [] });
 });
 
+test('nextUtcMidnight: next 00:00 UTC strictly after now, empty for invalid dates', () => {
+  assert.equal(nextUtcMidnight(new Date('2026-12-21T05:30:00Z')), '2026-12-22T00:00:00.000Z');
+  assert.equal(nextUtcMidnight(new Date('2026-12-21T00:00:00Z')), '2026-12-22T00:00:00.000Z', 'exactly midnight rolls to the next day');
+  assert.equal(nextUtcMidnight('2026-12-21T23:59:59Z'), '2026-12-22T00:00:00.000Z');
+  assert.equal(nextUtcMidnight(new Date('2026-12-21T00:00:00.001Z')), '2026-12-22T00:00:00.000Z');
+  assert.equal(nextUtcMidnight(new Date('invalid')), '');
+});
+
+test('formatBangkokTime: UTC+7 wall time with no daylight saving, empty for invalid dates', () => {
+  assert.equal(formatBangkokTime('2026-12-21T00:30:00Z'), '2026-12-21 07:30+07:00');
+  assert.equal(formatBangkokTime(new Date('2026-12-21T17:00:00Z')), '2026-12-22 00:00+07:00');
+  assert.equal(formatBangkokTime(Date.parse('2026-12-21T23:59:00Z')), '2026-12-22 06:59+07:00');
+  assert.equal(formatBangkokTime(new Date('invalid')), '');
+  assert.equal(formatBangkokTime('not-a-date'), '');
+});
+
+test('parseUntilOption: utc-day default, relative durations, ISO timestamps, invalid input throws', () => {
+  const now = new Date('2026-12-21T05:30:00Z');
+  const midnight = '2026-12-22T00:00:00.000Z';
+  assert.equal(parseUntilOption(null, now), midnight);
+  assert.equal(parseUntilOption('', now), midnight);
+  assert.equal(parseUntilOption('utc-day', now), midnight);
+  assert.equal(parseUntilOption('UTC-DAY', now), midnight);
+  assert.equal(parseUntilOption('30m', now), '2026-12-21T06:00:00.000Z');
+  assert.equal(parseUntilOption('2h', now), '2026-12-21T07:30:00.000Z');
+  assert.equal(parseUntilOption('1d', now), '2026-12-22T05:30:00.000Z');
+  assert.equal(parseUntilOption('2026-12-25T00:00:00+07:00', now), '2026-12-24T17:00:00.000Z');
+  assert.equal(parseUntilOption('2026-12-24T00:00:00.000Z', now), '2026-12-24T00:00:00.000Z');
+  assert.throws(() => parseUntilOption('not-a-date', now), /invalid --until value "not-a-date"/);
+  assert.throws(() => parseUntilOption('2w', now), /invalid --until value/);
+  assert.throws(() => parseUntilOption('1h', new Date('invalid')), /invalid "now" date/);
+});
+
+test('recordPoolExhausted: provider and reason create a time-bounded poolEvents entry', () => {
+  const now = new Date('2026-12-21T05:00:00Z');
+  const original = { exhaustedPools: {}, calibration: {} };
+  const provider = 'opencode/opencode/muse-ember-1.1-free';
+  const state = recordPoolExhausted(original, 'opencode', {
+    now,
+    provider,
+    reason: 'Free usage limit reached'
+  });
+  assert.equal(state.exhaustedPools.opencode, '2026-12-21');
+  assert.deepEqual(state.poolEvents.opencode, {
+    exhaustedAt: '2026-12-21T05:00:00.000Z',
+    until: '2026-12-22T00:00:00.000Z',
+    provider,
+    reason: 'Free usage limit reached'
+  });
+  assert.deepEqual(original, { exhaustedPools: {}, calibration: {} }, 'input state not mutated');
+
+  const reasonOnly = recordPoolExhausted(original, 'opencode-go', { now, reason: '  quota  ' });
+  assert.equal(reasonOnly.poolEvents['opencode-go'].provider, null);
+  assert.equal(reasonOnly.poolEvents['opencode-go'].reason, 'quota');
+
+  const noEvent = recordPoolExhausted(original, 'opencode', { now });
+  assert.equal(noEvent.poolEvents, undefined, 'no poolEvents without provider or reason');
+});
+
+test('recordModelExhausted: stores the until window per model without mutating the input', () => {
+  const now = new Date('2026-12-21T05:00:00Z');
+  const provider = 'opencode/opencode/deepseek-v4.1-flash-free';
+  const other = 'opencode/opencode/muse-ember-1.1-free';
+  const original = { exhaustedModels: { [other]: { until: '2026-12-21T06:00:00.000Z' } } };
+  const state = recordModelExhausted(original, provider, { now, until: '2h', reason: 'manual' });
+  assert.deepEqual(state.exhaustedModels[provider], {
+    exhaustedAt: '2026-12-21T05:00:00.000Z',
+    until: '2026-12-21T07:00:00.000Z',
+    reason: 'manual'
+  });
+  assert.ok(state.exhaustedModels[other], 'other models kept');
+  assert.deepEqual(original, { exhaustedModels: { [other]: { until: '2026-12-21T06:00:00.000Z' } } });
+
+  const defaultUntil = recordModelExhausted({}, provider, { now });
+  assert.equal(defaultUntil.exhaustedModels[provider].until, '2026-12-22T00:00:00.000Z');
+  assert.equal(defaultUntil.exhaustedModels[provider].reason, '');
+
+  const iso = recordModelExhausted({}, provider, { now, until: '2026-12-24T00:00:00Z' });
+  assert.equal(iso.exhaustedModels[provider].until, '2026-12-24T00:00:00.000Z');
+});
+
+test('isModelExhausted: active pool day and model window block, expired ones do not', () => {
+  const provider = 'opencode/opencode/deepseek-v4.1-flash-free';
+  const other = 'opencode/opencode-go/subq-savant-1.4-free';
+  const day = new Date('2026-12-21T05:00:00Z');
+  const nextDay = new Date('2026-12-22T00:00:00Z');
+
+  const poolState = { exhaustedPools: { opencode: '2026-12-21' } };
+  assert.equal(isModelExhausted(poolState, provider, day), true);
+  assert.equal(isModelExhausted(poolState, provider, nextDay), false, 'pool expiry is the UTC day');
+  assert.equal(isModelExhausted(poolState, other, day), false, 'other pool unaffected');
+
+  const modelState = { exhaustedModels: { [provider]: { until: '2026-12-21T07:00:00.000Z' } } };
+  assert.equal(isModelExhausted(modelState, provider, new Date('2026-12-21T06:59:00Z')), true);
+  assert.equal(isModelExhausted(modelState, provider, new Date('2026-12-21T07:00:00Z')), false, 'until is exclusive');
+  assert.equal(isModelExhausted(modelState, provider, nextDay), false);
+  assert.equal(isModelExhausted(modelState, other, day), false);
+
+  assert.equal(isModelExhausted({ exhaustedModels: { [provider]: { until: 'not-a-date' } } }, provider, day), false);
+  assert.equal(isModelExhausted(null, provider, day), false);
+  assert.equal(isModelExhausted({}, 'opencode/opencode-go/deepseek-v4.1-flash', day), false, 'paid ids are never blocked');
+});
+
+test('clearFreeExhaustion: clears one pool, one model, or everything without mutating', () => {
+  const provider = 'opencode/opencode/deepseek-v4.1-flash-free';
+  const original = {
+    exhaustedPools: { opencode: '2026-12-21', 'opencode-go': '2026-12-21' },
+    poolEvents: { opencode: { until: '2026-12-22T00:00:00.000Z' } },
+    exhaustedModels: { [provider]: { until: '2026-12-21T07:00:00.000Z' } },
+    calibration: { opencode: { stepLimits: [1], tokenLimits: [] } }
+  };
+  const poolCleared = clearFreeExhaustion(original, { pool: 'opencode' });
+  assert.deepEqual(poolCleared.exhaustedPools, { 'opencode-go': '2026-12-21' });
+  assert.deepEqual(poolCleared.poolEvents, {});
+  assert.ok(poolCleared.exhaustedModels[provider], 'models kept when clearing a pool');
+  assert.deepEqual(poolCleared.calibration, original.calibration, 'calibration kept');
+
+  const modelCleared = clearFreeExhaustion(original, { provider });
+  assert.deepEqual(modelCleared.exhaustedModels, {});
+  assert.deepEqual(modelCleared.exhaustedPools, original.exhaustedPools, 'pools kept when clearing a model');
+
+  const allCleared = clearFreeExhaustion(original, { all: true });
+  assert.deepEqual(allCleared.exhaustedPools, {});
+  assert.deepEqual(allCleared.poolEvents, {});
+  assert.deepEqual(allCleared.exhaustedModels, {});
+  assert.deepEqual(allCleared.calibration, original.calibration);
+
+  const untouched = clearFreeExhaustion(original);
+  assert.deepEqual(untouched.exhaustedPools, original.exhaustedPools);
+  assert.deepEqual(untouched.exhaustedModels, original.exhaustedModels);
+
+  assert.ok(original.exhaustedPools.opencode, 'input state not mutated');
+});
+
+test('activeFreeExhaustions: lists active pools and models with Bangkok expiry, omits expired', () => {
+  const now = new Date('2026-12-21T05:00:00Z');
+  const activeModel = 'opencode/opencode/deepseek-v4.1-flash-free';
+  const expiredModel = 'opencode/opencode/muse-ember-1.1-free';
+  const state = {
+    exhaustedPools: { opencode: '2026-12-21' },
+    poolEvents: {
+      opencode: {
+        exhaustedAt: '2026-12-21T04:00:00.000Z',
+        until: '2026-12-21T06:00:00.000Z',
+        provider: 'opencode/opencode/deepseek-v4.1-flash-free',
+        reason: 'Free usage limit reached'
+      },
+      'opencode-go': { until: '2026-12-21T04:00:00.000Z', reason: 'expired' }
+    },
+    exhaustedModels: {
+      [activeModel]: { exhaustedAt: '2026-12-21T04:00:00.000Z', until: '2026-12-21T07:00:00.000Z', reason: 'manual' },
+      [expiredModel]: { until: '2026-12-21T04:00:00.000Z' }
+    }
+  };
+  const active = activeFreeExhaustions(state, now);
+  assert.equal(active.now, '2026-12-21T05:00:00.000Z');
+  assert.equal(active.bangkokNow, '2026-12-21 12:00+07:00');
+  assert.deepEqual(active.pools, [{
+    pool: 'opencode',
+    until: '2026-12-21T06:00:00.000Z',
+    untilBangkok: '2026-12-21 13:00+07:00',
+    exhaustedAt: '2026-12-21T04:00:00.000Z',
+    provider: 'opencode/opencode/deepseek-v4.1-flash-free',
+    reason: 'Free usage limit reached'
+  }]);
+  assert.deepEqual(active.models, [{
+    provider: activeModel,
+    until: '2026-12-21T07:00:00.000Z',
+    untilBangkok: '2026-12-21 14:00+07:00',
+    exhaustedAt: '2026-12-21T04:00:00.000Z',
+    reason: 'manual'
+  }]);
+
+  const empty = activeFreeExhaustions({}, now);
+  assert.deepEqual(empty.pools, []);
+  assert.deepEqual(empty.models, []);
+
+  const poolOnlyEvent = activeFreeExhaustions({
+    poolEvents: { 'opencode-go': { until: '2026-12-21T06:00:00.000Z' } }
+  }, now);
+  assert.equal(poolOnlyEvent.pools.length, 1);
+  assert.equal(poolOnlyEvent.pools[0].pool, 'opencode-go');
+  assert.equal(poolOnlyEvent.pools[0].untilBangkok, '2026-12-21 13:00+07:00');
+});
+
 test('shouldSoftGuardPool: guards at 80 percent of calibrated or overridden limits', () => {
   assert.equal(FREE_SOFT_GUARD_RATIO, 0.8);
   const freeState = { calibration: { opencode: { stepLimits: [10, 20], tokenLimits: [1000] } } };
@@ -995,6 +1188,28 @@ function runRelay({ args, cwd, fakeBin, callsFile, stateFile, env }) {
 
 function findRun(calls, mode) {
   return calls.find((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === mode);
+}
+
+function runFreeState({ args, cwd, env }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [FREE_STATE_SCRIPT, ...args], {
+      cwd,
+      env: {
+        ...process.env,
+        RELAY_FREE_STATE_FILE: path.join(cwd, 'free-state.json'),
+        ...(env || {})
+      },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (c) => { stdout += c; });
+    child.stderr.on('data', (c) => { stderr += c; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
 }
 
 test('integration: --yes full run plans in plan mode, codes in build mode, saves plan, lists changed file', async (t) => {
@@ -1638,6 +1853,143 @@ test('integration: Free usage limit reached writes exhaustedPools and calibratio
   const saved = JSON.parse(fs.readFileSync(freeStatePath, 'utf8'));
   assert.equal(saved.exhaustedPools.opencode, '2026-12-21');
   assert.deepEqual(saved.calibration.opencode, { stepLimits: [42], tokenLimits: [1234] });
+});
+
+test('integration: free-state CLI status shows OK when empty and EXHAUSTED with Bangkok time when populated', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'free-state-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'free-state.json');
+
+  const empty = await runFreeState({ args: ['status'], cwd: dir });
+  assert.equal(empty.code, 0, empty.stderr);
+  assert.match(empty.stdout, /OK: no active free model\/pool limits/);
+
+  const until = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+  fs.writeFileSync(stateFile, JSON.stringify({
+    exhaustedPools: {},
+    poolEvents: {
+      opencode: {
+        exhaustedAt: new Date().toISOString(),
+        until,
+        provider: 'opencode/opencode/deepseek-v4.1-flash-free',
+        reason: 'Free usage limit reached'
+      }
+    }
+  }));
+  const populated = await runFreeState({ args: ['status'], cwd: dir });
+  assert.equal(populated.code, 0, populated.stderr);
+  assert.match(populated.stdout, /EXHAUSTED pool opencode: until /);
+  assert.ok(populated.stdout.includes(`until ${formatBangkokTime(until)} Bangkok`), populated.stdout);
+  assert.match(populated.stdout, /provider opencode\/opencode\/deepseek-v4\.1-flash-free/);
+  assert.match(populated.stdout, /reason: Free usage limit reached/);
+});
+
+test('integration: free-state CLI mark records a pool for a limit error and a single model with --until', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'free-state-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'free-state.json');
+  const provider = 'opencode/opencode/deepseek-v4.1-flash-free';
+
+  const before = utcDateKey(new Date());
+  const poolMark = await runFreeState({
+    args: ['mark', '--provider', provider, '--reason', 'Free usage limit reached'],
+    cwd: dir
+  });
+  const after = utcDateKey(new Date());
+  assert.equal(poolMark.code, 0, poolMark.stderr);
+  let saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.ok([before, after].includes(saved.exhaustedPools.opencode), saved.exhaustedPools.opencode);
+  assert.equal(saved.poolEvents.opencode.provider, provider);
+  assert.equal(saved.poolEvents.opencode.reason, 'Free usage limit reached');
+  assert.equal(saved.exhaustedModels, undefined);
+
+  const modelMark = await runFreeState({
+    args: ['mark', '--provider', provider, '--scope', 'model', '--until', '2h', '--reason', 'manual'],
+    cwd: dir
+  });
+  assert.equal(modelMark.code, 0, modelMark.stderr);
+  saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const entry = saved.exhaustedModels[provider];
+  assert.equal(entry.reason, 'manual');
+  const delta = Date.parse(entry.until) - Date.now();
+  assert.ok(delta > 90 * 60 * 1000 && delta <= 2 * 60 * 60 * 1000 + 60 * 1000, `until about 2h ahead, got ${entry.until}`);
+});
+
+test('integration: free-state CLI check exits 1 when exhausted and 0 when available', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'free-state-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'free-state.json');
+  const provider = 'opencode/opencode/deepseek-v4.1-flash-free';
+
+  const available = await runFreeState({ args: ['check', '--provider', provider], cwd: dir });
+  assert.equal(available.code, 0);
+  assert.ok(available.stdout.includes(`AVAILABLE ${provider}`), available.stdout);
+
+  fs.writeFileSync(stateFile, JSON.stringify({
+    exhaustedModels: {
+      [provider]: { until: new Date(Date.now() + 60 * 60 * 1000).toISOString(), reason: 'manual' }
+    }
+  }));
+  const exhausted = await runFreeState({ args: ['check', '--provider', provider], cwd: dir });
+  assert.equal(exhausted.code, 1);
+  assert.match(exhausted.stdout, /EXHAUSTED /);
+  assert.match(exhausted.stdout, /until .* Bangkok/);
+  assert.match(exhausted.stdout, /reason: manual/);
+});
+
+test('integration: free-state CLI clear --all empties pools, pool events, and models', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'free-state-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'free-state.json');
+  const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  fs.writeFileSync(stateFile, JSON.stringify({
+    exhaustedPools: { opencode: utcDateKey(new Date()) },
+    poolEvents: { opencode: { until } },
+    exhaustedModels: { 'opencode/opencode/deepseek-v4.1-flash-free': { until } },
+    calibration: { opencode: { stepLimits: [10], tokenLimits: [] } }
+  }));
+
+  const r = await runFreeState({ args: ['clear', '--all'], cwd: dir });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /cleared all free exhaustion entries/);
+  const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.deepEqual(saved.exhaustedPools, {});
+  assert.deepEqual(saved.poolEvents, {});
+  assert.deepEqual(saved.exhaustedModels, {});
+  assert.deepEqual(saved.calibration, { opencode: { stepLimits: [10], tokenLimits: [] } });
+});
+
+test('integration: relay skips a free model marked in exhaustedModels until a future timestamp', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const freeStatePath = path.join(dir, 'relay-free-state.json');
+  const until = '2026-12-21T10:00:00Z'; // after RELAY_NOW_ISO 2026-12-21T00:30:00Z
+  fs.writeFileSync(freeStatePath, JSON.stringify({
+    exhaustedPools: {},
+    calibration: {},
+    exhaustedModels: {
+      [DEEPSEEK_FREE]: { exhaustedAt: '2026-12-21T00:00:00Z', until, reason: 'maintenance window' }
+    }
+  }));
+
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.ok(
+    (r.stdout + r.stderr).includes(`relay: skipping ${DEEPSEEK_FREE}: model exhausted until ${until}`),
+    `skip message missing:\n${r.stdout}\n${r.stderr}`
+  );
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [EMBER_FREE],
+    'DeepSeek Free skipped, Ember Free runs first'
+  );
+  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'Ember Free coder created implemented.txt');
 });
 
 test('integration: --help prints usage with examples', async (t) => {
