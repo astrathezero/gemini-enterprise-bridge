@@ -28,6 +28,7 @@ const pii = require('./lib/pii');
 const usageLib = require('./lib/usage');
 const { BlockedPromptStore, resolveBlockedDir } = require('./lib/blocked');
 const { TabPool, ThreadLocks } = require('./lib/tabpool');
+const { statePath } = require('./lib/statedir');
 const redactSecrets = redactModule.redactSecrets;
 const isRedactEnabled = redactModule.isRedactEnabled;
 
@@ -296,9 +297,13 @@ ENVIRONMENT:
                             reports the block to the agent as a normal
                             content_filter/refusal reply, error fails the
                             request with HTTP 400 content_policy
+  BRIDGE_STATE_DIR          folder for the files the bridge writes: threads,
+                            usage log, blocked prompts, masking key (default:
+                            ~/.local/state/gemini-bridge, on Windows
+                            %LOCALAPPDATA%\\gemini-bridge\\state)
   BRIDGE_BLOCKED_DIR        folder keeping each prompt a policy blocked, as
-                            sent (default: .bridge/blocked, newest 200,
-                            0 = off)
+                            sent (default: blocked/ in the state folder,
+                            newest 200, 0 = off)
   BRIDGE_POLICY_RETRY       resend once when Enterprise blocks what is likely
                             the model's own reply (default: on, 0 = off)
   BRIDGE_POLICY_RETRY_MIN_MS a block arriving at least this long after sending
@@ -306,10 +311,10 @@ ENVIRONMENT:
   BRIDGE_MAX_PARALLEL       most prompts in flight per platform (default: 0 =
                             one per open tab of that platform)
   BRIDGE_USAGE_LOG          JSONL file for estimated token usage per request
-                            (default: .bridge/usage.jsonl, 0 = off)
+                            (default: usage.jsonl in the state folder, 0 = off)
   BRIDGE_THREADS_FILE       file holding saved conversation threads so later
                             turns still send only the delta after a restart
-                            (default: .bridge/threads.json, 0 = off)
+                            (default: threads.json in the state folder, 0 = off)
   BRIDGE_BUSY_WAIT_MS       how long a request waits for a busy webchat tab
                             (tab_busy) to free up before failing
                             (default: 180000, 0 = fail fast)
@@ -422,7 +427,7 @@ const threadsFileEnv = process.env.BRIDGE_THREADS_FILE;
 const THREADS_FILE =
   threadsFileEnv !== undefined && threadsFileEnv !== null && String(threadsFileEnv).trim() === ''
     ? null
-    : usageLib.resolveLogPath(threadsFileEnv, path.join(__dirname, '.bridge', 'threads.json'));
+    : usageLib.resolveLogPath(threadsFileEnv, statePath('threads.json'));
 const threadStoresByPlatform = new Map(); // platform -> ThreadStore
 if (THREADS_FILE) {
   const restored = loadThreadStores(THREADS_FILE, {
@@ -718,7 +723,7 @@ function bridgeErrorForExtensionError(data, platform) {
       err.reasons = reasons;
     }
     // What the model had written before Enterprise swapped the reply for
-    // its banned card (extension 2.2.1+): kept for .bridge/blocked only.
+    // its banned card (extension 2.2.1+): kept for the blocked/ folder only.
     if (data && typeof data.partialReply === 'string') err.partialReply = data.partialReply;
     if (data && Number.isFinite(data.elapsedMs) && data.elapsedMs >= 0) err.elapsedMs = data.elapsedMs;
     return err;
@@ -1183,11 +1188,11 @@ const ACTIVITY_LOG = [];
 let activitySeq = 0;
 
 // Estimated token usage per request: running totals plus one JSON line per
-// request in BRIDGE_USAGE_LOG (default .bridge/usage.jsonl; 0/off disables).
+// request in BRIDGE_USAGE_LOG (default usage.jsonl in the state folder; 0/off disables).
 // Prompts a webchat refused on policy grounds, one file per block, as sent
 // (redacted and PII-masked), for diagnosing what tripped the filter.
 const blockedPrompts = new BlockedPromptStore({
-  dir: resolveBlockedDir(process.env.BRIDGE_BLOCKED_DIR, path.join(__dirname, '.bridge', 'blocked')),
+  dir: resolveBlockedDir(process.env.BRIDGE_BLOCKED_DIR, statePath('blocked')),
   onError: (err) => console.log(`\x1b[33m[Bridge] could not save the blocked prompt: ${err.message}\x1b[0m`)
 });
 
@@ -1199,7 +1204,7 @@ const brokenCalls = new BlockedPromptStore({
 });
 
 const usageRecorder = new usageLib.UsageRecorder({
-  filePath: usageLib.resolveLogPath(process.env.BRIDGE_USAGE_LOG, path.join(__dirname, '.bridge', 'usage.jsonl')),
+  filePath: usageLib.resolveLogPath(process.env.BRIDGE_USAGE_LOG, statePath('usage.jsonl')),
   onError: (err) => console.log(`\x1b[33m[Usage] could not write the usage log, keeping totals in memory only: ${err.message}\x1b[0m`)
 });
 
@@ -1217,12 +1222,11 @@ function flushPendingQuotaEvent(platform, account) {
   quotaEventReportedAt.set(key, Date.now());
   const event = usageRecorder.recordQuotaEvent(key, undefined, account);
   const w = event.window;
-  const since = new Date(w.since);
-  const hh = String(since.getHours()).padStart(2, '0');
-  const mm = String(since.getMinutes()).padStart(2, '0');
+  // Local date and time: the window can go back days.
+  const since = new Date(w.since).toLocaleString('sv-SE').slice(0, 16);
   const fmt = (n) => String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   console.log(
-    `\x1b[33m[Usage] ${key} quota reached after ${fmt(w.requests)} requests (${fmt(w.failed)} failed), ~${fmt(w.sent_tokens)} tokens sent, ~${fmt(w.output_tokens)} out since ${hh}:${mm} (est.)\x1b[0m`
+    `\x1b[33m[Usage] ${key} quota reached after ${fmt(w.requests)} requests (${fmt(w.failed)} failed), ~${fmt(w.sent_tokens)} tokens sent, ~${fmt(w.output_tokens)} out since ${since} (est.)\x1b[0m`
   );
   return event;
 }
@@ -1795,7 +1799,7 @@ async function completeChat(payload, options = {}) {
       prompts,
       attempts: policyBlocks
     });
-    if (file) console.log(`\x1b[33m[Bridge] blocked prompt saved: ${path.relative(__dirname, file)}\x1b[0m`);
+    if (file) console.log(`\x1b[33m[Bridge] blocked prompt saved: ${file}\x1b[0m`);
   };
   try {
     const messages = suggestionsLib.stripQuotaMessages(Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : []);

@@ -2,7 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseEnvFile, defaultEnvFile } = require('../scripts/service/launch.js');
+const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs');
+const { parseEnvFile, defaultEnvFile, stampConsole, rotateLog } = require('../scripts/service/launch.js');
 
 // Requiring scripts/service/launch.js above must not start the bridge: if it
 // did, this test process would never finish.
@@ -65,5 +68,43 @@ test('defaultEnvFile: honours GEMINI_BRIDGE_ENV_FILE', () => {
   } finally {
     if (prev === undefined) delete process.env.GEMINI_BRIDGE_ENV_FILE;
     else process.env.GEMINI_BRIDGE_ENV_FILE = prev;
+  }
+});
+
+test('stampConsole: local time in front, format arguments and objects kept', () => {
+  const lines = [];
+  const fake = {};
+  for (const name of ['log', 'info', 'warn', 'error']) fake[name] = (...args) => lines.push([name, ...args]);
+  stampConsole(fake, () => new Date(2026, 0, 5, 7, 8, 9, 40));
+
+  fake.log('\x1b[36m[Bridge] %s\x1b[0m', 'ready');
+  fake.warn('\n[Bridge Connected]');
+  fake.error({ code: 1 });
+  fake.log();
+  assert.deepEqual(lines, [
+    ['log', '2026-01-05 07:08:09.040 \x1b[36m[Bridge] %s\x1b[0m', 'ready'],
+    ['warn', '\n2026-01-05 07:08:09.040 [Bridge Connected]'],
+    ['error', '2026-01-05 07:08:09.040', { code: 1 }],
+    ['log', '2026-01-05 07:08:09.040 ']
+  ]);
+});
+
+test('rotateLog: a big log is emptied in place, so an open append handle goes on in the same file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'launch-log-'));
+  const file = path.join(dir, 'bridge.log');
+  try {
+    assert.equal(rotateLog(file, 10), false, 'no log yet');
+    fs.writeFileSync(file, 'short');
+    assert.equal(rotateLog(file, 10), false, 'under the limit');
+
+    const open = fs.openSync(file, 'a'); // as launchd holds it
+    fs.writeSync(open, ' and then some');
+    assert.equal(rotateLog(file, 10), true);
+    fs.writeSync(open, 'next line');
+    fs.closeSync(open);
+    assert.equal(fs.readFileSync(`${file}.1`, 'utf8'), 'short and then some');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'next line');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

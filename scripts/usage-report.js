@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * Reports token usage from a bridge usage log (.bridge/usage.jsonl).
+ * Reports token usage from a bridge usage log (usage.jsonl in its state folder).
  *
  *   node scripts/usage-report.js [--file <path>] [--days N]
  *                                [--platform <name>] [--account <name>]
@@ -19,6 +19,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { statePath } = require('../lib/statedir');
 
 let resolveLogPath;
 try {
@@ -41,7 +42,7 @@ const HELP = `Usage: node scripts/usage-report.js [options]
 Report bridge token usage by local day and by quota window per platform.
 
 Options:
-  --file <path>      Usage log file (default: .bridge/usage.jsonl;
+  --file <path>      Usage log file (default: usage.jsonl in the bridge's state folder;
                      env BRIDGE_USAGE_LOG overrides the default)
   --days <N>         Only the last N local days, today included (default: all)
   --platform <name>  Only platforms whose name contains <name>
@@ -1006,15 +1007,15 @@ function resolveInputFile(args) {
   if (args.file !== undefined && args.file !== null && String(args.file) !== '') {
     return { filePath: path.resolve(String(args.file)), displayPath: String(args.file), disabled: false };
   }
-  const defaultPath = path.resolve('.bridge', 'usage.jsonl');
+  const defaultPath = statePath('usage.jsonl');
   const resolved = resolveLogPath(process.env.BRIDGE_USAGE_LOG, defaultPath);
   if (resolved === null) {
-    return { filePath: null, displayPath: '.bridge/usage.jsonl', disabled: true };
+    return { filePath: null, displayPath: defaultPath, disabled: true };
   }
   const envValue = process.env.BRIDGE_USAGE_LOG;
   const displayPath =
     envValue === undefined || envValue === null || String(envValue).trim() === ''
-      ? '.bridge/usage.jsonl'
+      ? defaultPath
       : String(envValue);
   return { filePath: resolved, displayPath, disabled: false };
 }

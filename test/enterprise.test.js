@@ -1230,6 +1230,10 @@ function createContentHarness({
       // Live policy-block shape: no state, no segments, skipped reasons.
       partialSegments = [];
       finalSegments = [];
+    } else if (mainWorldScenario === 'plain') {
+      partialSegments = [{ text: 'All' }];
+      finalSegments = [{ text: 'All done.' }];
+      domParagraph = 'All';
     } else if (isMarkdownFallback) {
       partialSegments = [];
       finalSegments = [];
@@ -2578,6 +2582,32 @@ test('content.js uses the main-world answer.data when the DOM still shows a trun
   } finally {
     h.cleanup();
   }
+});
+
+test('content.js waits for follow-up chips only when the reply holds no command', async () => {
+  // The fake page never shows a chip, so a wait lasts the whole limit.
+  const waited = async (mainWorldScenario) => {
+    const h = createContentHarness({ withMainWorld: true, mainWorldScenario, withFooter: false });
+    try {
+      await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+      const done = h.getWs().onmessage({
+        data: JSON.stringify({
+          type: 'PROMPT', id: 'p-chips', text: 'Go on', safeMode: false, thread: { mode: 'new' },
+          wantSuggestions: true, suggestionsWaitMs: 4000
+        })
+      });
+      await waitFor(() => sourceLogs(h).length > 0, 15000);
+      const read = Date.now(); // the reply is complete here
+      await done;
+      assert.ok(h.sentOverWs.some((m) => m.type === 'RESPONSE'));
+      return Date.now() - read;
+    } finally {
+      h.cleanup();
+    }
+  };
+  const [command, answer] = await Promise.all([waited('truncated-success'), waited('plain')]);
+  assert.ok(command < 2000, `waited ${command} ms after a command`);
+  assert.ok(answer >= 3500, `waited only ${answer} ms after an answer`);
 });
 
 test('content.js (main world) joins multi-segment answers in order', async () => {

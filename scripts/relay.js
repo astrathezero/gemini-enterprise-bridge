@@ -68,6 +68,7 @@ const {
   coderFixPrompt,
   reviewPrompt
 } = require('../lib/relay');
+const { statePath } = require('../lib/statedir');
 
 const PASEO_BIN = process.env.PASEO_BIN || 'paseo';
 
@@ -464,14 +465,14 @@ function envPositiveNumber(name) {
 }
 
 // Bridge usage log for the Hydrogen rolling 24h soft cap: BRIDGE_USAGE_LOG
-// (0/off/false/no/none disables it) or the repo default .bridge/usage.jsonl.
+// (0/off/false/no/none disables it) or usage.jsonl in the bridge's state folder.
 function bridgeUsageLogPath() {
   const override = process.env.BRIDGE_USAGE_LOG;
   if (override !== undefined && override !== null && String(override).trim() !== '') {
     if (/^(0|off|false|no|none)$/i.test(String(override).trim())) return null;
     return path.resolve(String(override).trim());
   }
-  return path.join(__dirname, '..', '.bridge', 'usage.jsonl');
+  return statePath('usage.jsonl');
 }
 
 function readBridgeUsageLog() {

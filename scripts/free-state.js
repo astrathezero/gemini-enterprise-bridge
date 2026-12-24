@@ -34,6 +34,7 @@ const {
   recordPoolExhausted,
   shouldSoftGuardHydrogen
 } = require('../lib/relay');
+const { statePath } = require('../lib/statedir');
 
 const HELP = `Usage: npm run free-state -- <command> [options]
 
@@ -61,7 +62,7 @@ Env:
   RELAY_FREE_STATE_FILE  State file path (default:
                          ~/.cache/relay/opencode-free-state.json)
   BRIDGE_USAGE_LOG       Bridge usage log for the Hydrogen rolling 24h soft
-                         cap (default: <repo>/.bridge/usage.jsonl;
+                         cap (default: usage.jsonl in the bridge's state folder;
                          0/off/false/no/none disables it)
   RELAY_HYDROGEN_TOKEN_LIMIT  Hydrogen rolling 24h sent-token soft cap
                          (default: ${HYDROGEN_SOFT_CAP_TOKENS})
@@ -77,14 +78,14 @@ function stateFilePath() {
 }
 
 // Same bridge usage log resolution as relay: BRIDGE_USAGE_LOG
-// (0/off/false/no/none disables) or the repo default .bridge/usage.jsonl.
+// (0/off/false/no/none disables) or usage.jsonl in the bridge's state folder.
 function bridgeUsageLogPath() {
   const override = process.env.BRIDGE_USAGE_LOG;
   if (override !== undefined && override !== null && String(override).trim() !== '') {
     if (/^(0|off|false|no|none)$/i.test(String(override).trim())) return null;
     return path.resolve(String(override).trim());
   }
-  return path.join(__dirname, '..', '.bridge', 'usage.jsonl');
+  return statePath('usage.jsonl');
 }
 
 function envPositiveNumber(name) {

@@ -4198,7 +4198,8 @@
         throw monitorError;
       }
       let suggestions = [];
-      if (platform === 'Gemini Enterprise' && msg.wantSuggestions === true) {
+      // The bridge drops the chips of a reply that holds a command, so do not wait for them.
+      if (platform === 'Gemini Enterprise' && msg.wantSuggestions === true && !/tool_call/.test(result.text)) {
         try {
           const requestedWait = Number(msg.suggestionsWaitMs);
           const waitMs = Number.isFinite(requestedWait) ? Math.min(10000, Math.max(0, requestedWait)) : 2500;
@@ -4347,7 +4348,7 @@
       socket.send(
         JSON.stringify({
           type: 'HELLO',
-          version: '2.2.1-partial-reply',
+          version: '2.2.2-no-chip-wait',
           capabilities: ['threads', 'prompt-ids', 'tab-id'],
           ...(Number.isInteger(tabId) ? { tabId } : {}),
           ...(inFlightPromptId ? { activePromptId: inFlightPromptId } : {}),

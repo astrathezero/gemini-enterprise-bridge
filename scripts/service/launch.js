@@ -9,9 +9,12 @@
  * --no-repl. Values from the env file overwrite process.env and are never
  * printed (they may be secrets).
  *
- * When this module is required (instead of run as main) it only exports
- * { parseEnvFile, defaultEnvFile } and does not start the bridge, so unit
- * tests can exercise the parser.
+ * The service log has no other clock, so every console line gets the local
+ * time. launchd appends to its log files for ever; one over 10 MB is moved
+ * aside at start (on Windows run.ps1 does that).
+ *
+ * When this module is required (instead of run as main) it only exports its
+ * helpers and does not start the bridge, so unit tests can exercise them.
  */
 
 const fs = require('fs');
@@ -74,7 +77,43 @@ function parseEnvFile(text, warn) {
   return result;
 }
 
+/** Puts the local time, to the millisecond, in front of every console line. */
+function stampConsole(target = console, now = () => new Date()) {
+  for (const name of ['log', 'info', 'warn', 'error']) {
+    const write = target[name].bind(target);
+    target[name] = (first = '', ...rest) => {
+      const at = now();
+      // sv-SE writes a date the ISO way, but in local time.
+      const stamp = `${at.toLocaleString('sv-SE')}.${String(at.getMilliseconds()).padStart(3, '0')}`;
+      // A string may hold %s for the arguments after it, so it stays first; the
+      // time goes behind the blank lines it may start with.
+      if (typeof first === 'string') write(first.replace(/^\n*/, (blank) => `${blank}${stamp} `), ...rest);
+      else write(stamp, first, ...rest);
+    };
+  }
+}
+
+/** Moves a log over `maxBytes` to <file>.1; true when it did. */
+function rotateLog(file, maxBytes = 10 * 1024 * 1024) {
+  try {
+    if (fs.statSync(file).size <= maxBytes) return false;
+    // launchd has the file open for appending: empty it, a rename would take
+    // the coming lines along.
+    fs.copyFileSync(file, `${file}.1`);
+    fs.truncateSync(file);
+    return true;
+  } catch {
+    return false; // no log yet, or not ours to change: never a reason not to start
+  }
+}
+
 function main() {
+  if (process.platform === 'darwin') {
+    const logDir = path.join(os.homedir(), 'Library', 'Logs', 'gemini-bridge');
+    for (const name of ['bridge.log', 'bridge.err.log']) rotateLog(path.join(logDir, name));
+  }
+  stampConsole();
+
   const repoRoot = path.resolve(__dirname, '..', '..');
   const cliPath = path.join(repoRoot, 'cli.js');
   const envFile = defaultEnvFile();
@@ -96,9 +135,7 @@ function main() {
     console.log(`[service] no env file at ${envFile}`);
   }
 
-  console.log(
-    `[service] starting gemini-bridge ${new Date().toISOString()} pid=${process.pid} node=${process.version}`
-  );
+  console.log(`[service] starting gemini-bridge pid=${process.pid} node=${process.version}`);
 
   const extraArgs = process.argv.slice(2);
   process.argv = extraArgs.includes('--no-repl')
@@ -109,4 +146,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { parseEnvFile, defaultEnvFile };
+module.exports = { parseEnvFile, defaultEnvFile, stampConsole, rotateLog };

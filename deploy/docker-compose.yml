@@ -30,6 +30,7 @@ services:
       - PORT=8765
       - BRIDGE_HOST=0.0.0.0
       - BRIDGE_NO_REPL=1
+      - BRIDGE_STATE_DIR=/app/.bridge                # the bridge-data volume above
       - BRIDGE_URLS=${BRIDGE_URLS:-https://vertexaisearch.cloud.google/}
       - BRIDGE_DEFAULT_PLATFORM=${BRIDGE_DEFAULT_PLATFORM:-Gemini Enterprise}
       - BRIDGE_THREAD_MODE=${BRIDGE_THREAD_MODE:-auto}
