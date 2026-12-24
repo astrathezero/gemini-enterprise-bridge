@@ -12,9 +12,16 @@ const {
   leaveOutToolResults,
   withholdEnabled
 } = require('../lib/withhold');
+const { tokenFor, restoreAll } = require('../lib/pii');
 
-test('WITHHELD_MARKER is the Thai withheld marker', () => {
-  assert.equal(WITHHELD_MARKER, '[ซ่อนโค้ดส่วนที่เกี่ยวกับรหัส/สิทธิ์การเข้าถึง]');
+/** The marker for these hidden lines, without their indentation. */
+function marker(lines) {
+  const n = lines.split('\n').length;
+  return `[${tokenFor('HIDDEN_LINES', lines)}: ${n} line${n === 1 ? '' : 's'}]`;
+}
+
+test('every marker starts with WITHHELD_MARKER', () => {
+  assert.ok(marker('password = x').startsWith(WITHHELD_MARKER));
 });
 
 test('RISKY_LINE_RE is one case-insensitive regex matching every credential term', () => {
@@ -80,27 +87,27 @@ test('RISKY_LINE_RE matches access-control function identifiers and not plain pr
 test('withholdText merges spans whose gap is at most 2 unmarked lines, and not gap 3', () => {
   const merged = withholdText('client_secret = 1\nkeep-a\nkeep-b\npassword = x\ntail');
   assert.equal(merged.count, 1);
-  assert.equal(merged.text, `${WITHHELD_MARKER}\ntail`);
+  assert.equal(merged.text, `${marker('client_secret = 1\nkeep-a\nkeep-b\npassword = x')}\ntail`);
 
   const separate = withholdText('client_secret = 1\na\nb\nc\npassword = x\ntail');
   assert.equal(separate.count, 2);
-  assert.equal(separate.text, `${WITHHELD_MARKER}\na\nb\nc\n${WITHHELD_MARKER}\ntail`);
+  assert.equal(separate.text, `${marker('client_secret = 1')}\na\nb\nc\n${marker('password = x')}\ntail`);
 });
 
 test('withholdText keeps the first span line indentation and counts spans', () => {
   const r = withholdText('        privateKey = x\nnext line\na\nb\n\tapiKey = y');
   assert.equal(r.count, 2);
-  assert.equal(r.text, `        ${WITHHELD_MARKER}\nnext line\na\nb\n\t${WITHHELD_MARKER}`);
+  assert.equal(r.text, `        ${marker('        privateKey = x')}\nnext line\na\nb\n\t${marker('\tapiKey = y')}`);
 
   const mergedIndent = withholdText('  client_secret = 1\n      password = x');
   assert.equal(mergedIndent.count, 1);
-  assert.equal(mergedIndent.text, `  ${WITHHELD_MARKER}`);
+  assert.equal(mergedIndent.text, `  ${marker('  client_secret = 1\n      password = x')}`);
 });
 
 test('withholdText withholds an access-control function line while clean lines survive', () => {
   const r = withholdText('before\nconst ok = chapter.checkPaidAccess(user);\nafter');
   assert.equal(r.count, 1);
-  assert.equal(r.text, `before\n${WITHHELD_MARKER}\nafter`);
+  assert.equal(r.text, `before\n${marker('const ok = chapter.checkPaidAccess(user);')}\nafter`);
 });
 
 test('withholdText returns unchanged text as the same string with count 0', () => {
@@ -191,16 +198,16 @@ test('withholdMessages skips system/developer and handles string, text and tool_
 
   assert.equal(out[0].content, 'client_secret in system stays');
   assert.equal(out[1].content, 'password in developer stays');
-  assert.equal(out[2].content, `hello\n${WITHHELD_MARKER}\nbye`);
-  assert.equal(out[3].content, `${WITHHELD_MARKER}\nclean`);
+  assert.equal(out[2].content, `hello\n${marker('client_secret = x')}\nbye`);
+  assert.equal(out[3].content, `${marker('refreshToken = abc')}\nclean`);
   // tool_calls arguments and tool_use inputs stay valid/unchanged.
   assert.deepEqual(out[4], before[4]);
   assert.equal(out[4].tool_calls[0].function.arguments, '{"path":"client_secret"}');
-  assert.equal(out[5].content[0].text, `${WITHHELD_MARKER}\nsecond line`);
+  assert.equal(out[5].content[0].text, `${marker('apiKey = 1')}\nsecond line`);
   assert.deepEqual(out[5].content[1], before[5].content[1], 'image part untouched');
   assert.deepEqual(out[5].content[2], before[5].content[2], 'tool_use input untouched');
-  assert.equal(out[5].content[3].content, WITHHELD_MARKER);
-  assert.equal(out[5].content[4].content[0].text, WITHHELD_MARKER);
+  assert.equal(out[5].content[3].content, marker('password = hunter2'));
+  assert.equal(out[5].content[4].content[0].text, marker('accessToken = 1'));
   assert.equal(out[5].content[4].content[1].text, 'clean text');
 });
 

@@ -455,3 +455,55 @@ test('proactive: an over-limit transcript is sent compacted as a new thread', { 
     'proactive compaction log line'
   );
 });
+
+/** Sends one more user turn and returns the bridge's answer appended to `messages`. */
+async function nextTurn(base, messages, text) {
+  messages.push({ role: 'user', content: text });
+  const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages });
+  assert.equal(r.status, 200, r.text);
+  messages.push({ role: 'assistant', content: r.json.choices[0].message.content });
+}
+
+test('proactive: a prompt compaction cannot shrink stays in its thread instead of being resent every step', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_MAX_CONTEXT_CHARS: '5000', BRIDGE_COMPACT_CHARS: '3000' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s-compact-d', [
+    { text: 'first reply' },
+    { text: 'second reply' },
+    { text: 'third reply' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'enterprise tab connected');
+
+  // Compaction never drops or trims the system prompt, so this one alone keeps every rebuild over the limit.
+  const messages = [{ role: 'system', content: 'rule '.repeat(1400) }];
+  await nextTurn(base, messages, 'step one');
+  await nextTurn(base, messages, 'step two');
+  await nextTurn(base, messages, 'step three');
+
+  assert.deepEqual(tab.prompts.map((p) => p.thread.mode), ['new', 'continue', 'continue']);
+  assert.ok(tab.prompts[0].text.length > 5000, 'the first prompt has to carry everything');
+  for (const p of tab.prompts.slice(1)) assert.ok(p.text.length < 1000, `resent ${p.text.length} chars`);
+  assert.match(bridge.output(), /staying in the same thread/);
+});
+
+test('proactive: a grown conversation restarts once, then goes on with deltas', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_MAX_CONTEXT_CHARS: '5000', BRIDGE_COMPACT_CHARS: '3000' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s-compact-e', [
+    { text: 'ok' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'enterprise tab connected');
+
+  const messages = [{ role: 'system', content: 'Be concise.' }];
+  for (let i = 0; i < 7; i++) await nextTurn(base, messages, `step ${i} ` + 'x'.repeat(900));
+
+  const modes = tab.prompts.map((p) => p.thread.mode);
+  assert.equal(modes.filter((m) => m === 'new').length, 2, modes.join(' '));
+  assert.equal(modes[modes.length - 1], 'continue', modes.join(' '));
+  const restart = tab.prompts[modes.lastIndexOf('new')];
+  assert.ok(restart.text.length < 5000, `restarted with ${restart.text.length} chars`);
+});

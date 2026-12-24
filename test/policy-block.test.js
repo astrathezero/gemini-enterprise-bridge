@@ -2,13 +2,16 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('fs');
 const http = require('http');
+const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const WebSocket = require('ws');
 const anthropic = require('../lib/anthropic');
 const { policyBlockMode, policyBlockNotice } = require('../lib/redact');
 const { REPLY_BLOCKED_HINT } = require('../lib/prompt');
+const { maskPii } = require('../lib/pii');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -534,7 +537,8 @@ function connectScriptedTab(port, url, script) {
             })
           );
         } else {
-          ws.send(JSON.stringify({ type: 'RESPONSE', id: msg.id, text: step.text, url }));
+          const text = typeof step.text === 'function' ? step.text(msg.text) : step.text;
+          ws.send(JSON.stringify({ type: 'RESPONSE', id: msg.id, text, url }));
         }
       }, step.delayMs || 0);
     });
@@ -1121,4 +1125,182 @@ test('a saved thread in another Enterprise app (no tab on it) starts a new threa
   assert.equal(tab.prompts[1].thread.mode, 'new', 'does not continue the thread in the old app');
   assert.ok(tab.prompts[1].text.includes('first question'), 'new thread carries the full transcript');
   await waitFor(base, async () => bridge.output().includes('which no open tab can reach; starting a new thread'), 'log line');
+});
+
+/* ---------------- replies that carry masked values ---------------- */
+
+const WRITE_TOOL = {
+  type: 'function',
+  function: {
+    name: 'write_file',
+    parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } }, required: ['path', 'content'] }
+  }
+};
+const CONTACT = 'test.user@example.com';
+const contactTurn = () => [
+  { role: 'user', content: 'Copy the contact into b.txt' },
+  { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'write_file', arguments: '{"path":"a.txt","content":"x"}' } }] },
+  { role: 'tool', tool_call_id: 'call_1', content: `contact: ${CONTACT}` }
+];
+const contactToken = () => maskPii(CONTACT, new Map()).text;
+const writeCall = (content) => '```tool_call\n' + JSON.stringify({ name: 'write_file', arguments: { path: 'b.txt', content } }) + '\n```';
+
+test('a masked value from before a restart still comes back as the real value', { timeout: 60000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-restart-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { BRIDGE_THREADS_FILE: path.join(dir, 'threads.json') };
+  const url = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s-restart';
+  const messages = contactTurn();
+  const ask = async (bridge, reply) => {
+    const tab = await connectScriptedTab(bridge.port, url, [{ text: reply }]);
+    t.after(() => tab.ws.close());
+    await waitFor(bridge.base, async () => (await getStatus(bridge.base)).tabs.length === 1, 'enterprise tab connected');
+    const r = await postJson(bridge.base, '/v1/chat/completions', { model: 'gemini-enterprise', messages, tools: [WRITE_TOOL] });
+    assert.equal(r.status, 200, r.text);
+    return { sent: tab.prompts[0], message: r.json.choices[0].message };
+  };
+
+  const first = await startBridge(env);
+  t.after(() => stopBridge(first));
+  const before = await ask(first, 'Got the contact.');
+  assert.ok(before.sent.text.includes(contactToken()), 'the address was masked');
+  assert.ok(!before.sent.text.includes(CONTACT));
+  await stopBridge(first);
+
+  messages.push({ role: 'assistant', content: before.message.content }, { role: 'user', content: 'Go on.' });
+  const second = await startBridge(env);
+  t.after(() => stopBridge(second));
+  const after = await ask(second, writeCall(contactToken()));
+  assert.equal(after.sent.thread.mode, 'continue', 'the new process never saw the address in a prompt');
+  assert.deepEqual(JSON.parse(after.message.tool_calls[0].function.arguments), { path: 'b.txt', content: CONTACT });
+});
+
+// Made-up values. The two passwords are what the policy retry hides as whole
+// lines; the token is hidden as a value.
+const SETTINGS = [
+  'contact: test.user@example.com',
+  'name: shop',
+  'port: 8080',
+  'debug: false',
+  "password: 'made-up-1'",
+  "backup_password: 'made\"up\\2'",
+  'region: a',
+  'zone: b',
+  'size: 3',
+  "bot_token: 'made-up-token-3'",
+  ''
+].join('\n');
+const SETTINGS_SECRETS = ['made-up-1', 'made"up', 'made-up-token-3', 'test.user@example.com'];
+const settingsTurn = () => [
+  { role: 'user', content: 'Copy settings.yml to b.txt and log in' },
+  { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{"path":"settings.yml"}' } }] },
+  { role: 'tool', tool_call_id: 'call_1', content: SETTINGS }
+];
+/** What the prompt shows of settings.yml. */
+const shownSettings = (prompt) => /\[Script output: read \(call_1\)\]:\n([\s\S]*?)\n\n---/.exec(prompt)[1];
+/** A reply that writes the file as the prompt showed it and uses its token in a command. */
+const copySettings = (prompt) => {
+  const shown = shownSettings(prompt);
+  const token = /bot_token: '(.*)'/.exec(shown)[1];
+  return [
+    `I copy it and log in with ${token}.`,
+    `\`\`\`tool_call\n{"name":"write_file","arguments":{"path":"b.txt"}}\n<<<content\n${shown}\n>>>content\n\`\`\``,
+    `\`\`\`tool_call\n{"name":"write_file","arguments":{"path":"login.sh","content":"./login '${token}'"}}\n\`\`\``
+  ].join('\n\n');
+};
+const assertCopied = (message) => {
+  const [copy, login] = message.tool_calls.map((c) => JSON.parse(c.function.arguments));
+  assert.deepEqual(copy, { path: 'b.txt', content: SETTINGS });
+  assert.deepEqual(login, { path: 'login.sh', content: "./login 'made-up-token-3'" });
+};
+
+test('hidden values reach the harness as the real ones, and are hidden again in the next prompts', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge();
+  t.after(() => stopBridge(bridge));
+  const tab = await connectScriptedTab(bridge.port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s-hidden', [
+    { text: copySettings },
+    { text: 'Done.' },
+    { text: 'Done again.' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(bridge.base, async () => (await getStatus(bridge.base)).tabs.length === 1, 'enterprise tab connected');
+  const messages = settingsTurn();
+  const ask = async (body = {}) => {
+    const r = await postJson(bridge.base, '/v1/chat/completions', { model: 'gemini-enterprise', messages, tools: [WRITE_TOOL], ...body });
+    assert.equal(r.status, 200, r.text);
+    return r.json;
+  };
+
+  const first = (await ask()).choices[0].message;
+  assertCopied(first);
+  assert.equal(first.content, 'I copy it and log in with made-up-token-3.');
+
+  // The harness sends the real values back in the history.
+  messages.push(first, ...first.tool_calls.map((c) => ({ role: 'tool', tool_call_id: c.id, content: `ok ${c.function.arguments}` })));
+  await ask();
+  assert.equal(tab.prompts[1].thread.mode, 'continue', 'the reply is recognised with the real values in it');
+  messages.push({ role: 'user', content: 'Start over, the token was made-up-token-3' });
+  await ask({ messages: [{ role: 'system', content: 'Another session.' }, ...messages] });
+  assert.equal(tab.prompts[2].thread.mode, 'new');
+  for (const [i, p] of tab.prompts.entries()) {
+    for (const secret of SETTINGS_SECRETS) assert.ok(!p.text.includes(secret), `prompt ${i + 1} shows ${secret}`);
+  }
+  assert.ok(shownSettings(tab.prompts[0].text).includes("password: '[REDACTED_"));
+});
+
+test('after a policy block and a restart, hidden lines and values still come back whole', { timeout: 60000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-hidden-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { BRIDGE_THREADS_FILE: path.join(dir, 'threads.json') };
+  const url = 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s-lines';
+  const messages = settingsTurn();
+  const ask = async (bridge, script) => {
+    const tab = await connectScriptedTab(bridge.port, url, script);
+    t.after(() => tab.ws.close());
+    await waitFor(bridge.base, async () => (await getStatus(bridge.base)).tabs.length === 1, 'enterprise tab connected');
+    const r = await postJson(bridge.base, '/v1/chat/completions', { model: 'gemini-enterprise', messages, tools: [WRITE_TOOL] });
+    assert.equal(r.status, 200, r.text);
+    return { prompts: tab.prompts, message: r.json.choices[0].message };
+  };
+
+  const first = await startBridge(env);
+  t.after(() => stopBridge(first));
+  const before = await ask(first, [{ block: true, elapsedMs: 900 }, { text: 'I have read it.' }]);
+  assert.equal(before.prompts.length, 2);
+  const accepted = before.prompts[1].text;
+  assert.match(shownSettings(accepted), /^\[HIDDEN_LINES_[0-9a-f]{8}: 2 lines\]$/m);
+  for (const secret of SETTINGS_SECRETS) assert.ok(!accepted.includes(secret), `the retry shows ${secret}`);
+  await stopBridge(first);
+  assert.equal(fs.statSync(env.BRIDGE_THREADS_FILE).mode & 0o777, 0o600);
+
+  messages.push({ role: 'assistant', content: before.message.content }, { role: 'user', content: 'Go on.' });
+  const second = await startBridge(env);
+  t.after(() => stopBridge(second));
+  const after = await ask(second, [{ text: () => copySettings(accepted) }]);
+  assert.equal(after.prompts[0].thread.mode, 'continue', 'the new process never saw the file in a prompt');
+  assertCopied(after.message);
+});
+
+test('a reply whose tool call cannot be used is kept next to the blocked prompts, masked', { timeout: 60000 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-broken-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bridge = await startBridge({ BRIDGE_BLOCKED_DIR: path.join(dir, 'blocked') });
+  t.after(() => stopBridge(bridge));
+  const broken = '```tool_call\n{"name":"write_file","arguments":{"path":"b.txt","content":"' + contactToken() + ' \\d"}}\n```';
+  const tab = await connectScriptedTab(bridge.port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s-broken', [
+    { text: broken },
+    { text: writeCall('fixed') }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(bridge.base, async () => (await getStatus(bridge.base)).tabs.length === 1, 'enterprise tab connected');
+  const r = await postJson(bridge.base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: contactTurn(), tools: [WRITE_TOOL] });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(tab.prompts.length, 2, 'asked once to write the call again');
+
+  const files = fs.readdirSync(path.join(dir, 'broken-calls'));
+  assert.equal(files.length, 1);
+  const saved = fs.readFileSync(path.join(dir, 'broken-calls', files[0]), 'utf8');
+  assert.match(saved, /reasons: +.*not valid JSON/);
+  assert.ok(saved.includes(broken), 'the reply is kept as Gemini wrote it');
+  assert.ok(!saved.includes(CONTACT));
 });

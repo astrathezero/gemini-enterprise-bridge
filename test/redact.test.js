@@ -8,11 +8,18 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const WebSocket = require('ws');
-const { redactSecrets } = require('../lib/redact');
+const { redactSecrets: hideSecrets } = require('../lib/redact');
 const { buildFullPrompt, buildDeltaPrompt } = require('../lib/prompt');
 const anthropic = require('../lib/anthropic');
 
 const ROOT = path.join(__dirname, '..');
+
+/** Every hidden value has its own token. Most tests only look at where one is. */
+const plain = (text) => String(text).replace(/\[REDACTED_[0-9a-f]{8}\]/g, '[REDACTED]');
+const redactSecrets = (...args) => {
+  const r = hideSecrets(...args);
+  return { ...r, text: plain(r.text) };
+};
 
 /* ---------------- redactSecrets: key/value pairs ---------------- */
 
@@ -279,7 +286,7 @@ const secretToolResult = {
 test('full prompt redacts OpenAI tool results but not the user turn', () => {
   const text = buildFullPrompt([sys, user, assistant, secretToolResult], { tools: TOOLS });
   assert.ok(!text.includes('hunter2-secret'));
-  assert.match(text, /"password":"\[REDACTED\]"/);
+  assert.match(plain(text), /"password":"\[REDACTED\]"/);
   assert.ok(text.includes('hello from notes'));
   assert.match(text, /\[User\]:\nWhat is in notes\.txt\?/);
 });
@@ -290,7 +297,7 @@ test('delta prompt redacts the new OpenAI tool result', () => {
     allMessages: [sys, user, assistant, secretToolResult]
   });
   assert.ok(!text.includes('hunter2-secret'));
-  assert.match(text, /\[Tool Result: read_file \(call_1\)\]:\n\{"username":"bob","password":"\[REDACTED\]"\}/);
+  assert.match(plain(text), /\[Tool Result: read_file \(call_1\)\]:\n\{"username":"bob","password":"\[REDACTED\]"\}/);
 });
 
 test('anthropic tool_result blocks are redacted in full and delta prompts', () => {
@@ -325,7 +332,7 @@ test('anthropic tool_result blocks are redacted in full and delta prompts', () =
 
   const full = buildFullPrompt(payload.messages, { tools: payload.tools, platform: 'Gemini Enterprise' });
   assert.ok(!full.includes('anthropic-secret-value'));
-  assert.match(full, /\[Script output: read_file \(toolu_1\)\]:\npassword: \[REDACTED\]/);
+  assert.match(plain(full), /\[Script output: read_file \(toolu_1\)\]:\npassword: \[REDACTED\]/);
 
   const toolMsg = payload.messages.find((m) => m.role === 'tool');
   const delta = buildDeltaPrompt([toolMsg], {
@@ -334,7 +341,7 @@ test('anthropic tool_result blocks are redacted in full and delta prompts', () =
     platform: 'Gemini Enterprise'
   });
   assert.ok(!delta.includes('anthropic-secret-value'));
-  assert.match(delta, /password: \[REDACTED\]/);
+  assert.match(plain(delta), /password: \[REDACTED\]/);
 });
 
 test('attached file content handed to collectFile is redacted (plaintext and base64)', () => {
@@ -349,7 +356,7 @@ test('attached file content handed to collectFile is redacted (plaintext and bas
   });
   assert.equal(captured.length, 1);
   assert.ok(!String(captured[0].data).includes('file-secret-value'));
-  assert.ok(String(captured[0].data).includes('[REDACTED]'));
+  assert.ok(plain(captured[0].data).includes('[REDACTED]'));
   // The caller's object is not mutated.
   assert.ok(filePart.file.data.includes('file-secret-value'));
 
@@ -369,7 +376,7 @@ test('attached file content handed to collectFile is redacted (plaintext and bas
   assert.equal(b64Captured.length, 1);
   const decoded = Buffer.from(b64Captured[0].data, 'base64').toString('utf8');
   assert.ok(!decoded.includes('b64-secret-value'));
-  assert.ok(decoded.includes('API_KEY=[REDACTED]'));
+  assert.ok(plain(decoded).includes('API_KEY=[REDACTED]'));
 });
 
 test('BRIDGE_REDACT_SECRETS=0 disables redaction in the prompt builder', () => {
@@ -377,8 +384,7 @@ test('BRIDGE_REDACT_SECRETS=0 disables redaction in the prompt builder', () => {
   process.env.BRIDGE_REDACT_SECRETS = '0';
   try {
     const text = buildFullPrompt([sys, user, assistant, secretToolResult], { tools: TOOLS });
-    assert.ok(text.includes('hunter2-secret'));
-    assert.ok(!text.includes('[REDACTED]'));
+    assert.ok(text.includes('"password":"hunter2-secret"'));
   } finally {
     if (prev === undefined) delete process.env.BRIDGE_REDACT_SECRETS;
     else process.env.BRIDGE_REDACT_SECRETS = prev;
@@ -559,7 +565,7 @@ test('both API paths redact tool results, and a policy refusal becomes a content
   assert.equal(r.status, 200, r.text);
   let prompt = tab.prompts[tab.prompts.length - 1];
   assert.ok(!prompt.text.includes('hunter2-secret'), prompt.text);
-  assert.match(prompt.text, /"password":"\[REDACTED\]"/);
+  assert.match(plain(prompt.text), /"password":"\[REDACTED\]"/);
   assert.ok(prompt.text.includes('hello from notes'));
   await waitFor(base, async () => bridge.output().includes('[Bridge] redacted 1 secret(s)'), 'redaction logged');
 
@@ -595,7 +601,7 @@ test('both API paths redact tool results, and a policy refusal becomes a content
   assert.equal(r.status, 200, r.text);
   prompt = tab.prompts[tab.prompts.length - 1];
   assert.ok(!prompt.text.includes('anthropic-secret-value'), prompt.text);
-  assert.match(prompt.text, /password: \[REDACTED\]/);
+  assert.match(plain(prompt.text), /password: \[REDACTED\]/);
 
   // Attached text file: content sent with the prompt is redacted as well.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-redact-'));
@@ -617,7 +623,7 @@ test('both API paths redact tool results, and a policy refusal becomes a content
   assert.ok(Array.isArray(prompt.files) && prompt.files.length >= 1, JSON.stringify(prompt.files));
   const sentText = Buffer.from(prompt.files[0].data, 'base64').toString('utf8');
   assert.ok(!sentText.includes('file-secret-value-12345'), sentText);
-  assert.ok(sentText.includes('API_KEY=[REDACTED]'), sentText);
+  assert.ok(plain(sentText).includes('API_KEY=[REDACTED]'), sentText);
   assert.ok(sentText.includes('hello file'), sentText);
 
   // Policy refusal, OpenAI non-streaming: HTTP error, type content_policy.
@@ -825,8 +831,134 @@ test('compared literals are redacted for Gemini Enterprise tool results only', (
     { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
     { role: 'tool', tool_call_id: 'c1', content: src }
   ];
-  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini Enterprise' }).includes('password === "[REDACTED]"'));
-  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini' }).includes('hunter2-secret'));
+  assert.ok(plain(buildFullPrompt(msgs, { platform: 'Gemini Enterprise' })).includes('password === "[REDACTED]"'));
+  msgs[2].content = src.replace('hunter2', 'hunter5'); // a value that was not hidden before
+  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini' }).includes('hunter5-secret'));
+});
+
+test('passwords in commands, SQL and connect calls are redacted without a key that names them', () => {
+  const basic = Buffer.from('deploy:made-up-1').toString('base64');
+  const hidden = [
+    ['mysql -u root -pmade-up-1 shop', 'mysql -u root -p[REDACTED] shop'],
+    ["mysqldump --single-transaction -u root -p'made-up-1' shop > x.sql", "mysqldump --single-transaction -u root -p'[REDACTED]' shop > x.sql"],
+    ['sshpass -p made-up-1 ssh deploy@example.com', 'sshpass -p [REDACTED] ssh deploy@example.com'],
+    ['curl -s -u deploy:made-up-1 https://example.com', 'curl -s -u deploy:[REDACTED] https://example.com'],
+    ['lftp -u deploy,made-up-1 ftp.example.com', 'lftp -u deploy,[REDACTED] ftp.example.com'],
+    ['tool --password=made-up-1 --verbose', 'tool --password=[REDACTED] --verbose'],
+    ['tool --token made-up-1', 'tool --token [REDACTED]'],
+    ["CREATE USER 'app'@'%' IDENTIFIED BY 'made-up-1';", "CREATE USER 'app'@'%' IDENTIFIED BY '[REDACTED]';"],
+    ["define('DB_PASSWORD', 'made-up-1');", "define('DB_PASSWORD', '[REDACTED]');"],
+    ["define( 'AUTH_KEY', 'made up 1' );", "define( 'AUTH_KEY', '[REDACTED]' );"],
+    ["ftp_login($conn, 'deploy', 'made-up-1');", "ftp_login($conn, 'deploy', '[REDACTED]');"],
+    ["new PDO(\n  $dsn,\n  'app',\n  'made-up-1'\n)", "new PDO(\n  $dsn,\n  'app',\n  '[REDACTED]'\n)"],
+    ["smtp.login('deploy', 'made-up-1')", "smtp.login('deploy', '[REDACTED]')"],
+    ["'client_secret' => 'made-up-1',", "'client_secret' => '[REDACTED]',"],
+    [`curl -H 'Authorization: Basic ${basic}'`, "curl -H 'Authorization: Basic [REDACTED]'"]
+  ];
+  for (const [input, expected] of hidden) assert.equal(redactSecrets(input).text, expected);
+  for (const input of [
+    'mysql -u root -p shop',
+    'mysql -u root -p"$DB_PASS" shop',
+    'mysqldump -p${DB_PASS} shop',
+    'mysql -u root --protocol=tcp -P 3306',
+    'curl -u "$FTP_USER:$FTP_PASS" https://example.com',
+    'apt-get install mysql-client php-pear',
+    '--password is read from the file, --token TOKEN is not',
+    "'password' => 'required|min:8|confirmed',",
+    "'password' => $request->password,",
+    "$rows['token'] => $row",
+    "define('DB_PASSWORD', getenv('DB_PASSWORD'));",
+    'new PDO($dsn, $user, $pass)',
+    "IDENTIFIED BY '<password>'",
+    'Basic authentication and Basic usage'
+  ]) {
+    assert.equal(redactSecrets(input).text, input);
+  }
+});
+
+test('a password is redacted however the file or command writes it, and comes back', () => {
+  const V = 'made-up-1x';
+  const hash = `$2y$10$${'0'.repeat(53)}`;
+  const { restoreAll } = require('../lib/pii');
+  for (const input of [
+    `DEPLOY_PASS=${V}`,
+    `SECRET_KEY=${V}`,
+    `APP_KEY=base64:${V}`,
+    `export SSHPASS='${V}'`,
+    `ftp_pass: ${V}`,
+    `{"user":"deploy","pass":"${V}"}`,
+    `define('DB_PASS', '${V}');`,
+    `$db['default']['password'] = '${V}';`,
+    `os.environ["DB_PASSWORD"] = "${V}"`,
+    `$dbPass = '${V}';`,
+    `if ($_POST['password'] === '${V}') {`,
+    `password := "${V}"`,
+    `const dbPass = "${V}"`,
+    `<password>${V}</password>`,
+    `<Pass encoding="base64">${V}</Pass>`,
+    `machine ftp.example.com login deploy password ${V}`,
+    `ENV DB_PASSWORD ${V}`,
+    `ssh2_auth_password($c, 'deploy', '${V}');`,
+    `mysql_connect('localhost', 'app', '${V}')`,
+    `DriverManager.getConnection(url, "app", "${V}")`,
+    `ftp.login(user, "${V}")`,
+    `requests.get(url, auth=('deploy', '${V}'))`,
+    `'auth' => ['deploy', '${V}'],`,
+    `curl_setopt($ch, CURLOPT_USERPWD, 'deploy:${V}');`,
+    `redis-cli -h cache.example.com -a ${V} ping`,
+    `openssl rsa -in k.pem -passin pass:${V}`,
+    `docker login -u deploy -p ${V}`,
+    `unzip -P ${V} backup.zip`,
+    `7z x -p${V} backup.7z`,
+    `gpg --batch --passphrase ${V} -d x.gpg`,
+    `htpasswd -b .htpasswd deploy ${V}`,
+    `htpasswd -nb deploy ${V}`,
+    `echo '${V}' | sudo -S systemctl restart nginx`,
+    `echo 'deploy:${V}' | sudo chpasswd`,
+    `SET PASSWORD FOR 'app'@'%' = PASSWORD('${V}');`,
+    `ALTER USER 'app' WITH PASSWORD '${V}';`,
+    `INSERT INTO users (username, password) VALUES ('owner', '${V}');`,
+    `| 1 | owner | ${hash} |`
+  ]) {
+    const { text } = hideSecrets(input, { comparisons: true, logins: true });
+    assert.ok(!text.includes(V) && !text.includes(hash), text);
+    assert.equal(restoreAll(text), input);
+  }
+  // Every row, only the named column, whatever else the row holds.
+  assert.equal(
+    redactSecrets(`INSERT INTO \`users\` (\`id\`, \`note\`, \`pass\`, \`at\`) VALUES (1, 'it''s (a), b', '${V}', NOW()), (2, 'x', '${V}2', NULL) ON DUPLICATE KEY UPDATE note = 'keep-1x';`).text,
+    "INSERT INTO `users` (`id`, `note`, `pass`, `at`) VALUES (1, 'it''s (a), b', '[REDACTED]', NOW()), (2, 'x', '[REDACTED]', NULL) ON DUPLICATE KEY UPDATE note = 'keep-1x';"
+  );
+  // The whole value of an env line, also behind a file reader's line number.
+  assert.equal(redactSecrets('12: SMTP_PASSWORD=made up four words').text, '12: SMTP_PASSWORD=[REDACTED]');
+});
+
+test('words and code that only look like a password stay readable', () => {
+  for (const input of [
+    "cache: 'no-cache', bypass: 'cache-control-1'",
+    'PASS: test_login_v2',
+    'All tests pass: everything is fine, 12 of 12',
+    'first_pass = lint(files)',
+    '{"name":"lint","pass":"true","fail":"no"}',
+    "primary_key: 'user_id_1', cacheKey: 'users-v2'",
+    '<input type="password" name="password">',
+    '<label for="password">Password</label>',
+    '<password>${db.password}</password>',
+    "$pass = $_POST['pass'];",
+    "if ($_POST['password'] === $row['password']) {",
+    "$db['password'] = getenv('DB_PASS');",
+    'password := os.Getenv("DB_PASS")',
+    "'pass' => $config['pass'],",
+    'docker run --name web -p 8080:80 nginx',
+    'htpasswd -n deploy > .htpasswd',
+    'echo hello | sudo tee /etc/motd',
+    "INSERT INTO users (username, password) VALUES (?, ?), (:u, :p);",
+    "INSERT INTO notes (id, body) VALUES (1, 'made-up-1x');",
+    'ALTER TABLE users ADD password VARCHAR(255) NOT NULL',
+    'Fill in the login form password field'
+  ]) {
+    assert.equal(hideSecrets(input, { comparisons: true, logins: true }).text, input);
+  }
 });
 
 test('login pairs are redacted for Gemini Enterprise tool results only', () => {
@@ -844,6 +976,7 @@ test('login pairs are redacted for Gemini Enterprise tool results only', () => {
     { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
     { role: 'tool', tool_call_id: 'c1', content: src }
   ];
-  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini Enterprise' }).includes("username: '[REDACTED]'"));
-  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini' }).includes('e2eadmin'));
+  assert.ok(plain(buildFullPrompt(msgs, { platform: 'Gemini Enterprise' })).includes("username: '[REDACTED]'"));
+  msgs[2].content = src.replace('e2eadmin', 'e5eadmin'); // a value that was not hidden before
+  assert.ok(buildFullPrompt(msgs, { platform: 'Gemini' }).includes('e5eadmin'));
 });

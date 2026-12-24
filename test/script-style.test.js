@@ -8,8 +8,12 @@ const {
   buildCorrection,
   toolProtocol,
   resolveToolStyle,
-  styleForPlatform
+  styleForPlatform,
+  renderMessage,
+  PLACEHOLDER_DATA_RULE,
+  PRIVATE_VALUE_RULE
 } = require('../lib/prompt');
+const { parseToolCalls } = require('../lib/toolcalls');
 
 const TOOLS = [
   {
@@ -147,6 +151,7 @@ const PROTOCOL_SNAPSHOT = [
   '- One JSON object per tool_call block. To call several tools at once, write several blocks.',
   '- The JSON must be valid: double-quote keys and strings, escape backslashes and quotes (for example "C:\\\\Users\\\\me").',
   '- After your tool_call block(s), stop. The harness runs them and the results come back in the next message as [Tool Result: <name> (<call id>)].',
+  "- PII_ID_1a2b3c4d, PII_EMAIL_1a2b3c4d, [REDACTED_1a2b3c4d] and lines like [HIDDEN_LINES_1a2b3c4d: 3 lines] stand for private content that stays on the user's computer. Copy them exactly as they are wherever that content belongs, also in files, edits and commands (in a shell command, inside single quotes): the harness puts the real content back, so a file that shows them is safe to edit or write again.",
   '- Never write a tool result yourself, never guess what a tool would return, and do not use your own built-in tools (web search, code execution, extensions, canvas) in place of these tools.',
   '- Use only the tool names listed here, with arguments that match their parameters.',
   '- When you need no tool, answer normally without any tool_call block.',
@@ -232,4 +237,68 @@ test('BRIDGE_TOOL_STYLE forces a style for every platform', () => {
     assert.equal(resolveToolStyle({ platform: 'Gemini Enterprise' }), 'script');
     assert.equal(resolveToolStyle({ platform: 'Gemini' }), 'protocol');
   });
+});
+
+test('script style: the prompt shows how to write raw text, and its example parses as shown', () => {
+  const text = buildFullPrompt([sys, user], { tools: TOOLS, style: 'script' });
+  assert.ok(text.includes(PLACEHOLDER_DATA_RULE));
+  assert.ok(text.includes(PRIVATE_VALUE_RULE));
+  assertClean(text);
+
+  const example = text.match(/```tool_call\n(\{.*\})\n(<<<content\n([\s\S]*?)\n>>>content\n```)/);
+  assert.ok(example, 'the prompt has an example with a raw section');
+  const parsed = parseToolCalls('```tool_call\n{"name":"write_file","arguments":{"path":"a.js"}}\n' + example[2], TOOLS);
+  assert.deepEqual(parsed.validCalls, [{ name: 'write_file', arguments: { path: 'a.js', content: `${example[3]}\n` } }]);
+});
+
+test('script style: the reminder and the correction repeat the raw text rule', () => {
+  const delta = buildDeltaPrompt([result], { tools: TOOLS, style: 'script', allMessages: [sys, user, assistant, result] });
+  const correction = buildCorrection(['bad'], TOOLS, 'script');
+  for (const text of [delta, correction]) {
+    assert.match(text, /raw under the JSON.*<<<content line.*>>>content line/);
+    assertClean(text);
+  }
+});
+
+test('script style round trip: parseToolCalls reads back a rendered multi-line call', () => {
+  const args = {
+    path: 'a.js',
+    content: 'first\n```js\ncode\n```\n>>>content```\n>>>content\nlast\n',
+    note: 'one\ntwo'
+  };
+  const msg = {
+    role: 'assistant',
+    content: null,
+    tool_calls: [{ id: 'call_9', type: 'function', function: { name: 'write_file', arguments: JSON.stringify(args) } }]
+  };
+  const text = renderMessage(msg, { style: 'script' });
+  assert.match(text, /<<<content:END\n/);
+  assert.match(text, /\n>>>content:END\n/);
+  const parsed = parseToolCalls(text, TOOLS);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(parsed.calls, [{ name: 'write_file', arguments: args }]);
+});
+
+test('schema maximum/minimum at MAX_SAFE_INTEGER are not in the prompt', () => {
+  const tools = [
+    {
+      type: 'function',
+      function: {
+        name: 'calc',
+        description: 'Calculate',
+        parameters: {
+          type: 'object',
+          properties: {
+            count: { type: 'number', maximum: 9007199254740991, minimum: -9007199254740991 },
+            level: { type: 'number', maximum: 10 }
+          },
+          required: ['count']
+        }
+      }
+    }
+  ];
+  const text = buildFullPrompt([sys, user], { tools, style: 'script' });
+  assert.doesNotMatch(text, /9007199254740991/);
+  assert.match(text, /"maximum":10/);
+  assertClean(text);
 });

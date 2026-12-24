@@ -122,7 +122,7 @@ test('a wrong file version loads as an empty Map and warns', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-persist-'));
   try {
     const file = path.join(dir, 'threads.json');
-    fs.writeFileSync(file, JSON.stringify({ version: 2, stores: {} }));
+    fs.writeFileSync(file, JSON.stringify({ version: 1, stores: {} }));
     const warnings = [];
     const loaded = loadThreadStores(file, { warn: (m) => warnings.push(m) });
     assert.equal(loaded.size, 0);

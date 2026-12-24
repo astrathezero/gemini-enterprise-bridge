@@ -1191,6 +1191,13 @@ const blockedPrompts = new BlockedPromptStore({
   onError: (err) => console.log(`\x1b[33m[Bridge] could not save the blocked prompt: ${err.message}\x1b[0m`)
 });
 
+// Replies whose tool calls could not be used, next to the blocked prompts:
+// they show which slips lib/toolcalls.js still has to ask the model to fix.
+const brokenCalls = new BlockedPromptStore({
+  dir: blockedPrompts.dir && path.join(path.dirname(blockedPrompts.dir), 'broken-calls'),
+  maxFiles: 50
+});
+
 const usageRecorder = new usageLib.UsageRecorder({
   filePath: usageLib.resolveLogPath(process.env.BRIDGE_USAGE_LOG, path.join(__dirname, '.bridge', 'usage.jsonl')),
   onError: (err) => console.log(`\x1b[33m[Usage] could not write the usage log, keeping totals in memory only: ${err.message}\x1b[0m`)
@@ -1676,7 +1683,7 @@ async function dispatchPrompt(
 }
 
 function sendPromptToChrome(promptText, files = [], options = {}) {
-  return dispatchPrompt(promptText, files, options).then((r) => r.text);
+  return dispatchPrompt(promptText, files, options).then((r) => pii.restoreAll(r.text));
 }
 
 function effectiveThreadMode(tab) {
@@ -1942,9 +1949,8 @@ async function completeChat(payload, options = {}) {
     // compacted transcript instead of typing the delta into it.
     const limits = compact.contextLimits();
     let activeMessages = transcript;
-    const buildCompacted = (budget, sourceMessages = activeMessages) => {
-      const c = compact.compactMessages(sourceMessages, { budgetChars: budget, toolResultChars: limits.toolResultChars });
-      const text = promptBuilder.buildFullPrompt(c.messages, {
+    const buildTranscript = (msgs) =>
+      promptBuilder.buildFullPrompt(msgs, {
         tools: offeredTools,
         toolChoice,
         toolDoc: TOOL_DOC,
@@ -1955,14 +1961,23 @@ async function completeChat(payload, options = {}) {
         onBreakdown: () => {},
         onRedact: () => {}
       });
-      return { text, ...c };
+    const buildCompacted = (budget, sourceMessages = activeMessages) => {
+      const c = compact.compactMessages(sourceMessages, { budgetChars: budget, toolResultChars: limits.toolResultChars });
+      return { text: buildTranscript(c.messages), ...c };
     };
-    if (
-      limits.maxChars > 0 &&
-      ((plan.mode === 'continue' && fullChars > limits.maxChars) ||
-        (plan.mode !== 'continue' && promptText.length > limits.maxChars))
-    ) {
-      const rebuilt = buildCompacted(limits.compactChars);
+    const overLimit =
+      limits.maxChars > 0 && (plan.mode === 'continue' ? fullChars : promptText.length) > limits.maxChars;
+    const rebuilt = overLimit ? buildCompacted(limits.compactChars) : null;
+    // Compaction never touches system prompts, so a huge one can leave the
+    // compacted transcript about as big as the conversation it replaces, and
+    // a new thread would be over the limit again on the very next step. Keep
+    // typing deltas until a restart frees real room; if the webchat does
+    // refuse the size, the prompt_too_large retry below takes over.
+    if (rebuilt && plan.mode === 'continue' && fullChars - rebuilt.text.length < limits.maxChars / 4) {
+      console.log(
+        `\x1b[33m[Bridge] ${platform}: conversation is at ${fullChars} chars (limit ${limits.maxChars}), but compacting would still leave ${rebuilt.text.length}; staying in the same thread\x1b[0m`
+      );
+    } else if (rebuilt) {
       const wouldReach = fullChars;
       thread = { mode: 'new' };
       plan = asNewThread(plan);
@@ -2051,17 +2066,7 @@ async function completeChat(payload, options = {}) {
     // Switch this request to a new thread carrying the full transcript
     // built from `msgs` (plus `extra` text at the end).
     const switchToNewThread = (msgs, extra = '') => {
-      let builtText = promptBuilder.buildFullPrompt(msgs, {
-        tools: offeredTools,
-        toolChoice,
-        toolDoc: TOOL_DOC,
-        collectFile: null,
-        platform,
-        toolStyle,
-        style: toolStyle,
-        onBreakdown: () => {},
-        onRedact: () => {}
-      });
+      let builtText = buildTranscript(msgs);
       let builtMessages = msgs;
       if (limits.maxChars > 0 && builtText.length > limits.maxChars) {
         const compacted = buildCompacted(limits.compactChars, msgs);
@@ -2285,6 +2290,19 @@ async function completeChat(payload, options = {}) {
         }
       }
     });
+    // Hidden values are remembered in memory only, but the webchat thread
+    // outlives a bridge restart. Rebuilding the transcript hides the same
+    // values behind the same tokens again, so a token never ends up in a file.
+    const restoreMasked = (r) => {
+      if (!pii.hasUnknownToken(r.text)) return r;
+      withhold.withholdMessages(messages);
+      buildTranscript(messages);
+      if (pii.hasUnknownToken(r.text)) {
+        console.log('\x1b[33m[Bridge] the reply holds a placeholder this bridge did not make; it is passed on as it is\x1b[0m');
+      }
+      return { ...r, text: pii.unmaskPii(r.text) };
+    };
+    result = restoreMasked(result);
     replies.push(result.text || '');
     logPlatform = result.platform || platform;
     logServedModel = result.model || null;
@@ -2308,6 +2326,15 @@ async function completeChat(payload, options = {}) {
       retries++;
       console.log(`\x1b[33m[Tool Call Fix ${retries}/${TOOL_RETRIES}]\x1b[0m ${parsed.problems.join(' | ')}`);
       logActivity('system', { message: `Asked the webchat to fix its tool call: ${parsed.problems.join(' ')}` });
+      brokenCalls.save({
+        source: options.source || 'unknown',
+        platform: logPlatform,
+        model: (typeof modelId === 'string' && modelId) || null,
+        servedModel: logServedModel,
+        thread: logThread,
+        reasons: parsed.problems,
+        reply: pii.maskPii(result.text).text
+      });
       const fixPrompt = promptBuilder.buildCorrection(parsed.problems, parseTools, {
         platform,
         toolStyle,
@@ -2331,6 +2358,7 @@ async function completeChat(payload, options = {}) {
         if (!isTabBusyError(err)) typedPrompts.push(fixPrompt);
         throw err;
       }
+      result = restoreMasked(result);
       logPlatform = result.platform || platform;
       logServedModel = result.model || null;
       replies.push(result.text || '');
@@ -2348,13 +2376,15 @@ async function completeChat(payload, options = {}) {
     const toolCalls = finalCalls.map((c) => ({
       id: newCallId(options.toolCallIdPrefix || 'call_'),
       type: 'function',
-      function: { name: c.name, arguments: JSON.stringify(c.arguments) }
+      // Everything the bridge hid goes back in, so the harness gets the same
+      // command it would have got had nothing been hidden.
+      function: { name: c.name, arguments: JSON.stringify(pii.mapStrings(c.arguments, pii.restoreAll)) }
     }));
 
     // Gemini Enterprise follow-up chips from the main send: a question tool
     // call when the harness offers one, otherwise a plain text list. Never
     // on top of a reply that already carries real tool calls.
-    let content = retries > 0 ? contentParts.join('\n\n').trim() : parsed.content;
+    let content = pii.restoreAll(retries > 0 ? contentParts.join('\n\n').trim() : parsed.content);
     const suggestionChips = Array.isArray(result.suggestions)
       ? result.suggestions.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim())
       : [];
@@ -2433,7 +2463,7 @@ async function completeChat(payload, options = {}) {
       threadMode: plan.mode,
       redactedSecrets: redactedSecretsCount,
       sentText: promptText,
-      rawText: result.text,
+      rawText: pii.restoreAll(result.text),
       tokenUsage,
       usage: usageLib.toOpenAIUsage(tokenUsage)
     };

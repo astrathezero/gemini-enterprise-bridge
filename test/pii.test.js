@@ -3,13 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
-const { maskPii, unmaskPii, isPiiMaskEnabled, isCardNumber } = require('../lib/pii');
+const { maskPii, unmaskPii, hasUnknownToken, isPiiMaskEnabled, isCardNumber, tokenFor } = require('../lib/pii');
 const { buildFullPrompt, buildDeltaPrompt, buildCorrection } = require('../lib/prompt');
 
-function expectedToken(prefix, value) {
-  const hex = crypto.createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 8);
-  return `${prefix}_${hex}`;
-}
+const expectedToken = tokenFor;
 
 /** Runs fn with BRIDGE_MASK_PII set to value (deleted when undefined), restoring the old value after. */
 function withMaskEnv(value, fn) {
@@ -348,4 +345,30 @@ test('delta prompt and correction prompts mask for Gemini Enterprise', () => {
     assert.ok(!correction.includes('1100500123456'), correction);
     assert.match(correction, /PII_ID_[0-9a-f]{8}/);
   });
+});
+
+/* ---------------- ordinary code stays readable ---------------- */
+
+test('placeholders written with zeros only are not masked', () => {
+  const text = "id 0000000000000, 0-0000-00000-00-0, bank 000-0-00000-0, 'account_no' => '0000000000'";
+  assert.deepEqual(maskPii(text, new Map()), { text, count: 0 });
+});
+
+test('a time in milliseconds stays readable unless its check digit makes it a possible ID', () => {
+  const start = '176600000000'; // a day in December 2025, last digit added below
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += Number(start[i]) * (13 - i);
+  const checkDigit = (11 - (sum % 11)) % 10;
+  for (let last = 0; last < 10; last++) {
+    const { count } = maskPii(`{"at":${start}${last}}`, new Map());
+    assert.equal(count, last === checkDigit ? 1 : 0, `last digit ${last}`);
+  }
+});
+
+test('hasUnknownToken is true only for tokens the vault cannot turn back', () => {
+  const vault = new Map();
+  const { text } = maskPii('mail test.user@example.com', vault);
+  assert.equal(hasUnknownToken(text, vault), false);
+  assert.equal(hasUnknownToken(text, new Map()), true);
+  assert.equal(hasUnknownToken('nothing masked here', new Map()), false);
 });
