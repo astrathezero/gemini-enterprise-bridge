@@ -73,7 +73,7 @@ const DEEPSEEK_FREE = 'opencode/opencode/deepseek-v4.1-flash-free';
 const EMBER_FREE = 'opencode/opencode/muse-ember-1.1-free';
 const DEEPSEEK_GO = 'opencode/opencode-go/deepseek-v4.1-flash';
 const EMBER_GO = 'opencode/opencode-go/muse-ember-1.1';
-const SUBQ_GO = 'opencode/opencode-go/subq-savant-1.4-free';
+const GENERIC_GO_FREE = 'opencode/opencode-go/model-c-free';
 
 function monthlyQuotaFixture(
   remainingPct,
@@ -120,14 +120,14 @@ test('isDeepSeekPeakTime: Bangkok peak windows and boundaries from UTC instants'
   }
 });
 
-test('coderChainForTime: Daily Free First then SubQ then off-peak DeepSeek -> Ember, peak Ember -> DeepSeek', () => {
+test('coderChainForTime: Daily Free First then off-peak DeepSeek -> Ember, peak Ember -> DeepSeek', () => {
   assert.deepEqual(coderChainForTime(OFF_PEAK_NOW), {
     coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO]
+    fallbacks: [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
   });
   assert.deepEqual(coderChainForTime(PEAK_NOW), {
     coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]
+    fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
   });
 });
 
@@ -174,14 +174,14 @@ test('isLowMonthlyQuota: strictly below 3 percent per day of usable quota and 2 
     coderChainFor({ now, quota: quota(28) }),
     {
       coder: DEEPSEEK_FREE,
-      fallbacks: [EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]
+      fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
     }
   );
   assert.deepEqual(
     coderChainFor({ now, quota: quota(2) }),
     {
       coder: DEEPSEEK_FREE,
-      fallbacks: [EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]
+      fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
     }
   );
   assert.deepEqual(coderChainFor({ now, quota: quota(72) }), coderChainForTime(now));
@@ -333,20 +333,20 @@ test('quotaZone: red/yellow/green boundaries with 2 percent reserve floor, legac
   }), 'green');
 });
 
-test('coderChainForZone: Daily Free First then SubQ before Paid Go in every zone', () => {
+test('coderChainForZone: Daily Free First before Paid Go in every zone', () => {
   for (const now of [OFF_PEAK_NOW, PEAK_NOW]) {
     assert.deepEqual(coderChainForZone({ now, zone: 'red' }), {
       coder: DEEPSEEK_FREE,
-      fallbacks: [EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]
+      fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
     });
   }
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'yellow' }), {
     coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_FREE, SUBQ_GO, DEEPSEEK_GO]
+    fallbacks: [EMBER_FREE, DEEPSEEK_GO]
   });
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'yellow' }), {
     coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_FREE, SUBQ_GO, EMBER_GO]
+    fallbacks: [EMBER_FREE, EMBER_GO]
   });
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green' }), coderChainForTime(OFF_PEAK_NOW));
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green' }), coderChainForTime(PEAK_NOW));
@@ -358,18 +358,18 @@ test('parseArgs: time-dependent defaults for injected off-peak and on-peak insta
   assert.equal(off.coder, DEEPSEEK_FREE);
   assert.equal(off.coderExplicit, false);
   assert.equal(off.coderFallback, EMBER_FREE);
-  assert.deepEqual(off.coderFallbacks, [EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO]);
+  assert.deepEqual(off.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
 
   const peak = parseArgs(['do the thing'], PEAK_NOW);
   assert.equal(peak.coder, DEEPSEEK_FREE);
   assert.equal(peak.coderExplicit, false);
   assert.equal(peak.coderFallback, EMBER_FREE);
-  assert.deepEqual(peak.coderFallbacks, [EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]);
+  assert.deepEqual(peak.coderFallbacks, [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]);
 
   const explicitCoder = parseArgs(['do the thing', '--coder', 'opencode/example/model'], PEAK_NOW);
   assert.equal(explicitCoder.coder, 'opencode/example/model');
   assert.equal(explicitCoder.coderExplicit, true);
-  assert.deepEqual(explicitCoder.coderFallbacks, [EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]);
+  assert.deepEqual(explicitCoder.coderFallbacks, [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]);
 
   const explicitChain = parseArgs(['do the thing', '--coder-fallbacks', 'opencode/example/a'], PEAK_NOW);
   assert.deepEqual(explicitChain.coderFallbacks, ['opencode/example/a']);
@@ -385,7 +385,7 @@ test('parseArgs defaults', () => {
   assert.equal(o.coder, DEEPSEEK_FREE);
   assert.equal(o.coderExplicit, false);
   assert.equal(o.coderFallback, EMBER_FREE);
-  assert.deepEqual(o.coderFallbacks, [EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO]);
+  assert.deepEqual(o.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
   assert.equal(o.coderFreeFallbacks, 'auto');
   assert.equal(o.bridge, 'http://localhost:8765');
   assert.equal(o.timeout, '15m');
@@ -411,10 +411,10 @@ test('parseArgs joins bare words and accepts flags with = and with values', () =
 
 test('parseArgs: --coder-fallback defaults, custom value, and off/none disabling', () => {
   assert.equal(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallback, EMBER_FREE);
-  assert.deepEqual(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallbacks, [EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO]);
+  assert.deepEqual(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
   assert.equal(
-    parseArgs(['do the thing', '--coder-fallback', 'opencode/opencode-go/subq-savant-1.4-free'], OFF_PEAK_NOW).coderFallback,
-    'opencode/opencode-go/subq-savant-1.4-free'
+    parseArgs(['do the thing', '--coder-fallback', GENERIC_GO_FREE], OFF_PEAK_NOW).coderFallback,
+    GENERIC_GO_FREE
   );
   const single = parseArgs(['do the thing', '--coder-fallback=opencode/example/model'], OFF_PEAK_NOW);
   assert.equal(single.coderFallback, 'opencode/example/model');
@@ -490,7 +490,7 @@ test('parseArgs: --coder-free-fallbacks defaults to auto, off/none disables, com
   );
   // only the free list is touched; the configured chain keeps its defaults
   const off = parseArgs(['do the thing', '--coder-free-fallbacks', 'off'], OFF_PEAK_NOW);
-  assert.deepEqual(off.coderFallbacks, [EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO]);
+  assert.deepEqual(off.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
   // and --coder-fallback(s) off leaves the free list on auto
   assert.equal(parseArgs(['do the thing', '--coder-fallbacks', 'off'], OFF_PEAK_NOW).coderFreeFallbacks, 'auto');
 });
@@ -566,7 +566,7 @@ test('bridge helpers: enterprise tab detection and status URL', () => {
   assert.equal(hasEnterpriseTab({ platform: 'Gemini Enterprise' }), true);
   assert.equal(hasEnterpriseTab(null), false);
   assert.equal(isGeminiBridgeProvider('opencode/gemini-bridge/gemini-enterprise'), true);
-  assert.equal(isGeminiBridgeProvider('opencode/opencode-go/subq-savant-1.4-free'), false);
+  assert.equal(isGeminiBridgeProvider(GENERIC_GO_FREE), false);
   assert.equal(bridgeStatusUrl('http://localhost:8765'), 'http://localhost:8765/api/status');
   assert.equal(bridgeStatusUrl('http://localhost:8765/'), 'http://localhost:8765/api/status');
   assert.equal(bridgeStatusUrl('http://localhost:8765/api/status'), 'http://localhost:8765/api/status');
@@ -589,7 +589,7 @@ test('freeModelsFromList: keeps -free model lines as Paseo ids, in order, no dup
   const text = [
     'opencode/muse-ember-1.1-free',
     '',
-    'opencode-go/subq-savant-1.4-free',
+    'opencode-go/model-c-free',
     '   opencode/muse-ember-1.1-free   ',
     'opencode/not-free-model',
     'garbage line',
@@ -598,7 +598,7 @@ test('freeModelsFromList: keeps -free model lines as Paseo ids, in order, no dup
   ].join('\n');
   assert.deepEqual(freeModelsFromList(text), [
     'opencode/opencode/muse-ember-1.1-free',
-    'opencode/opencode-go/subq-savant-1.4-free'
+    GENERIC_GO_FREE
   ]);
   assert.deepEqual(freeModelsFromList(''), []);
   assert.deepEqual(freeModelsFromList(null), []);
@@ -634,12 +634,12 @@ test('orderFreeFallbacks: preferred order first, then remaining discovered', () 
   const discovered = [
     'opencode/opencode/muse-ember-1.1-free',
     'opencode/opencode/custom-new-free',
-    'opencode/opencode-go/subq-savant-1.4-free'
+    GENERIC_GO_FREE
   ];
   assert.deepEqual(orderFreeFallbacks(discovered), [
     'opencode/opencode/muse-ember-1.1-free',
-    'opencode/opencode-go/subq-savant-1.4-free',
-    'opencode/opencode/custom-new-free'
+    'opencode/opencode/custom-new-free',
+    GENERIC_GO_FREE
   ]);
   assert.deepEqual(orderFreeFallbacks(['b', 'a'], ['a']), ['a', 'b']);
 
@@ -694,7 +694,7 @@ test('parseOpencodeStatsUsage: sums steps and non-cache tokens per free pool', (
         tokens: { input: 800, output: 200, reasoning: 100, cache: { read: 5000, write: 10 } }
       },
       { model: { id: 'muse-ember-1.1-free', providerID: 'opencode' }, steps: 8, tokens: { input: 400, output: 100, reasoning: 50 } },
-      { model: { id: 'subq-savant-1.4-free', providerID: 'opencode-go' }, steps: 5, tokens: { input: 100, output: 20, reasoning: 10 } },
+      { model: { id: 'model-c-free', providerID: 'opencode-go' }, steps: 5, tokens: { input: 100, output: 20, reasoning: 10 } },
       { model: { id: 'deepseek-v4.1-flash', providerID: 'opencode-go' }, steps: 99, tokens: { input: 9999, output: 9999, reasoning: 9999 } },
       { model: { id: 'tidepool-alpha-free', providerID: 'other' }, steps: 7, tokens: { input: 1, output: 1, reasoning: 1 } },
       null
@@ -833,7 +833,7 @@ test('recordModelExhausted: stores the until window per model without mutating t
 
 test('isModelExhausted: active pool day and model window block, expired ones do not', () => {
   const provider = 'opencode/opencode/deepseek-v4.1-flash-free';
-  const other = 'opencode/opencode-go/subq-savant-1.4-free';
+  const other = GENERIC_GO_FREE;
   const day = new Date('2026-12-21T05:00:00Z');
   const nextDay = new Date('2026-12-22T00:00:00Z');
 
@@ -1270,58 +1270,56 @@ test('integration: primary DeepSeek Free failure retries once with Ember Free fa
   assert.match(r.stdout, /coder-1/);
 });
 
-test('integration: first three coder runs fail and paid DeepSeek completes fourth in off-peak chain order', async (t) => {
+test('integration: first two coder runs fail and paid DeepSeek completes third in off-peak chain order', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '3' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '2' }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 4, 'DeepSeek Free plus Ember Free plus SubQ plus paid DeepSeek');
+  assert.equal(coderRuns.length, 3, 'DeepSeek Free plus Ember Free plus paid DeepSeek');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO, DEEPSEEK_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO]
   );
   assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for Ember Free');
-  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for SubQ');
-  assert.equal(coderRuns[3][coderRuns[3].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid DeepSeek');
+  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid DeepSeek');
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'paid DeepSeek coder created implemented.txt');
   assert.ok(!calls.some((a) => a.includes(EMBER_GO)), 'paid Ember not reached after paid DeepSeek succeeded');
   assert.match(r.stdout, /coder-1/);
 });
 
-test('integration: all five configured coder attempts fail, exit nonzero, output names every attempted model', async (t) => {
+test('integration: all four configured coder attempts fail, exit nonzero, output names every attempted model', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '5' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4' }
   });
   assert.notEqual(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout + r.stderr, /deepseek-v4\.1-flash-free/);
   assert.match(r.stdout + r.stderr, /muse-ember-1\.1-free/);
-  assert.match(r.stdout + r.stderr, /opencode-go\/subq-savant-1\.4-free/);
   assert.match(r.stdout + r.stderr, /opencode-go\/deepseek-v4\.1-flash/);
   assert.match(r.stdout + r.stderr, /opencode-go\/muse-ember-1\.1/);
   assert.match(r.stdout + r.stderr, /coding failed/);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 5, 'all five configured chain entries attempted');
+  assert.equal(coderRuns.length, 4, 'all four configured chain entries attempted');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
   );
   assert.equal(fs.existsSync(path.join(dir, 'implemented.txt')), false, 'no coder run succeeded');
 });
 
-test('integration: on-peak three free failures then paid Ember completes fourth', async (t) => {
+test('integration: on-peak two free failures then paid Ember completes third', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -1329,26 +1327,25 @@ test('integration: on-peak three free failures then paid Ember completes fourth'
     cwd: dir, fakeBin, callsFile, stateFile,
     env: {
       RELAY_NOW_ISO: '2026-12-21T02:00:00Z',
-      FAKE_PASEO_FAIL_CODER_RUNS: '3'
+      FAKE_PASEO_FAIL_CODER_RUNS: '2'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 4, 'DeepSeek Free plus Ember Free plus SubQ plus paid Ember');
+  assert.equal(coderRuns.length, 3, 'DeepSeek Free plus Ember Free plus paid Ember');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO, EMBER_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, EMBER_GO]
   );
   assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for Ember Free');
-  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for SubQ');
-  assert.equal(coderRuns[3][coderRuns[3].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid Ember');
+  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid Ember');
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'paid Ember coder created implemented.txt');
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_GO)), 'paid DeepSeek not reached after paid Ember succeeded');
 });
 
-test('integration: low monthly quota runs the red chain with SubQ before Paid Go in all five entries', async (t) => {
+test('integration: low monthly quota runs the red chain before Paid Go in all four entries', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -1357,7 +1354,7 @@ test('integration: low monthly quota runs the red chain with SubQ before Paid Go
     env: {
       FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(28)),
       RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
-      FAKE_PASEO_FAIL_CODER_RUNS: '4'
+      FAKE_PASEO_FAIL_CODER_RUNS: '3'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
@@ -1367,12 +1364,12 @@ test('integration: low monthly quota runs the red chain with SubQ before Paid Go
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 5, 'DeepSeek Free plus Ember Free plus SubQ plus Ember Go plus DeepSeek Go');
+  assert.equal(coderRuns.length, 4, 'DeepSeek Free plus Ember Free plus Ember Go plus DeepSeek Go');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO, EMBER_GO, DEEPSEEK_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
   );
-  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'DeepSeek Go fifth created implemented.txt');
+  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'DeepSeek Go fourth created implemented.txt');
 });
 
 test('integration: monthly quota at or below the 2 percent reserve floor is always red', async (t) => {
@@ -1418,7 +1415,7 @@ test('integration: high monthly quota keeps the green time-based chain with Deep
   assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
 });
 
-test('integration: burn-driven yellow runs Daily Free First then SubQ then the off-peak paid overflow', async (t) => {
+test('integration: burn-driven yellow runs Daily Free First then the off-peak paid overflow', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const statePath = path.join(dir, 'relay-usage-state.json');
@@ -1432,7 +1429,7 @@ test('integration: burn-driven yellow runs Daily Free First then SubQ then the o
     env: {
       FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(60)),
       RELAY_USAGE_STATE_FILE: statePath,
-      FAKE_PASEO_FAIL_CODER_RUNS: '3'
+      FAKE_PASEO_FAIL_CODER_RUNS: '2'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
@@ -1441,10 +1438,10 @@ test('integration: burn-driven yellow runs Daily Free First then SubQ then the o
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 4, 'Daily Free First plus SubQ plus the single off-peak paid model');
+  assert.equal(coderRuns.length, 3, 'Daily Free First plus the single off-peak paid model');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO, DEEPSEEK_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO]
   );
   assert.ok(!calls.some((a) => a.includes(EMBER_GO)), 'no paid Ember in the off-peak yellow overflow');
 });
@@ -1556,7 +1553,7 @@ test('integration: explicit --coder failure falls back to Ember Free next after 
   const bridge = await startFakeBridge(t);
 
   const r = await runRelay({
-    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder', 'opencode/opencode-go/subq-savant-1.4-free'],
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder', GENERIC_GO_FREE],
     cwd: dir, fakeBin, callsFile, stateFile,
     env: { FAKE_PASEO_FAIL_FIRST_CODER_RUN: '1' }
   });
@@ -1568,7 +1565,7 @@ test('integration: explicit --coder failure falls back to Ember Free next after 
   assert.equal(coderRuns.length, 2, 'explicit coder plus one fallback retry');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [SUBQ_GO, EMBER_FREE]
+    [GENERIC_GO_FREE, EMBER_FREE]
   );
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'Ember Free fallback created implemented.txt');
 });
@@ -1581,7 +1578,7 @@ test('integration: after the configured chain fails, auto-discovered free models
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '5', OPENCODE_BIN: opencodeBin }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4', OPENCODE_BIN: opencodeBin }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout, /configured coders failed; trying 1 free opencode model/);
@@ -1590,7 +1587,7 @@ test('integration: after the configured chain fails, auto-discovered free models
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/mimo-v2.6-flash-free']
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/mimo-v2.6-flash-free']
   );
   const providers = coderRuns.map((a) => a[a.indexOf('--provider') + 1]);
   assert.ok(
@@ -1598,7 +1595,7 @@ test('integration: after the configured chain fails, auto-discovered free models
     'free model run comes after the configured chain'
   );
   assert.ok(!providers.includes('opencode/opencode-go/iceman-contributor-free'), 'excluded free model never called');
-  assert.equal(coderRuns[5][coderRuns[5].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for the free model');
+  assert.equal(coderRuns[4][coderRuns[4].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for the free model');
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'free coder created implemented.txt');
 });
 
@@ -1613,7 +1610,7 @@ test('integration: free usage limit skips the rest of that pool but still tries 
       'opencode/opencode/model-a-free,opencode/opencode/model-b-free,opencode/opencode-go/model-c-free'
     ],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '5', FAKE_PASEO_FREE_LIMIT_CODER_RUN: '6' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4', FAKE_PASEO_FREE_LIMIT_CODER_RUN: '5' }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
 
@@ -1621,7 +1618,7 @@ test('integration: free usage limit skips the rest of that pool but still tries 
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/model-a-free', 'opencode/opencode-go/model-c-free']
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/model-a-free', 'opencode/opencode-go/model-c-free']
   );
   assert.ok(!calls.some((a) => a.includes('opencode/opencode/model-b-free')), 'same-pool free model skipped, never passed to paseo');
   assert.match(r.stdout + r.stderr, /relay: skipping opencode\/opencode\/model-b-free: opencode free usage limit reached/);
@@ -1634,7 +1631,7 @@ test('integration: --coder-free-fallbacks off runs no free model after the confi
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '5' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4' }
   });
   assert.notEqual(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout + r.stderr, /coding failed/);
@@ -1643,7 +1640,7 @@ test('integration: --coder-free-fallbacks off runs no free model after the confi
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, SUBQ_GO, DEEPSEEK_GO, EMBER_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
   );
   assert.ok(!calls.some((a) => a.includes('mimo-v2.6-flash-free')), 'no free model attempted');
 });
@@ -1669,7 +1666,7 @@ test('integration: a completed run with lastError counts as failure and moves to
   assert.equal(coderRuns.length, 2, 'completed-with-lastError run plus the next non-exhausted model');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, SUBQ_GO]
+    [DEEPSEEK_FREE, DEEPSEEK_GO]
   );
 });
 
@@ -1744,8 +1741,8 @@ test('integration: persisted exhausted opencode pool skips free models same UTC 
   assert.match(sameDay.stdout + sameDay.stderr, /opencode free pool exhausted until 00:00 UTC/);
   let calls = readCalls(callsFile);
   let coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 1, 'only SubQ runs on the exhausted opencode day');
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], SUBQ_GO, 'starts with SubQ from the opencode-go pool');
+  assert.equal(coderRuns.length, 1, 'only paid DeepSeek runs on the exhausted opencode day');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with paid DeepSeek after the opencode free pool is skipped');
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free never called on the exhausted day');
   assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free never called on the exhausted day');
 
@@ -1789,8 +1786,8 @@ test('integration: soft guard from opencode stats plus calibrated state skips fr
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 1, 'only SubQ runs when the opencode pool is soft-guarded');
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], SUBQ_GO, 'starts with SubQ from the opencode-go pool');
+  assert.equal(coderRuns.length, 1, 'only paid DeepSeek runs when the opencode pool is soft-guarded');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with paid DeepSeek after the opencode free pool is skipped');
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free skipped by the soft guard');
   assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free skipped by the soft guard');
 });
@@ -1816,7 +1813,7 @@ test('integration: soft guard via RELAY_FREE_STEP_LIMIT override skips free pool
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.equal(coderRuns.length, 1);
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], SUBQ_GO, 'starts with SubQ from the opencode-go pool');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with paid DeepSeek after the opencode free pool is skipped');
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free skipped by the step limit override');
   assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free skipped by the step limit override');
 });
@@ -1846,8 +1843,8 @@ test('integration: Free usage limit reached writes exhaustedPools and calibratio
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, SUBQ_GO],
-    'Ember Free skipped after the opencode pool hits its limit, SubQ next'
+    [DEEPSEEK_FREE, DEEPSEEK_GO],
+    'Ember Free skipped after the opencode pool hits its limit, paid DeepSeek next'
   );
   assert.ok(fs.existsSync(freeStatePath), 'free state file written on the limit error');
   const saved = JSON.parse(fs.readFileSync(freeStatePath, 'utf8'));
