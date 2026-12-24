@@ -1063,7 +1063,7 @@ function createContentHarness({
   reattachPreExistingOnInject = false,
   // Signed-in account fixture: accountTitle may carry an email/id, while the
   // visible nav text stays a display name.
-  accountName = 'Somporn Jitdee',
+  accountName = 'Test User',
   accountTitle = null,
   accountId = null,
   // Delay before the submitted prompt's turn renders, so the monitor
@@ -1881,7 +1881,7 @@ test('content.js extracts only the ucs-summary answer (fence intact, no thinking
     assert.equal(hello.model, 'Gemini 4 Hydrogen');
     assert.equal(hello.ready, true);
     assert.equal(hello.signedIn, true);
-    assert.equal(hello.account, 'Somporn Jitdee');
+    assert.equal(hello.account, 'Test User');
 
     const homeReport = h.runtimeMessages.find((m) => m.type === 'ENTERPRISE_HOME_URL');
     assert.ok(homeReport, 'content script should report the Enterprise home URL to the background worker');

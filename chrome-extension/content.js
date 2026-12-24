@@ -604,7 +604,7 @@
     'เข้าสู่ระบบ'
   ]);
 
-  // The account label is a display name (e.g. "Somporn Jitdee"), never an email.
+  // The account label is a display name (e.g. "Test User"), never an email.
   function looksLikeAccountName(raw) {
     const text = String(raw || '').replace(/\s+/g, ' ').trim();
     if (text.length < 2 || text.length > 60) return false;
