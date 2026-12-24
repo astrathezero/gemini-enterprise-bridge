@@ -66,6 +66,27 @@ test('threads survive a save/load round trip and the next turn continues by delt
   }
 });
 
+test('the ids of left-out tool outputs survive a save/load round trip and later turns', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'threads-persist-'));
+  try {
+    const file = path.join(dir, 'threads.json');
+    const store = new ThreadStore({ platform: 'Gemini' });
+    const p1 = store.plan([sys, user], TOOLS, 'Gemini');
+    store.record(p1, { url: URL, leftOut: [], reply: { ids: ['call_1'], text: '' } });
+    assert.equal('leftOut' in store.threads[0], false, 'nothing left out, nothing stored');
+    const p2 = store.plan([sys, user, assistant1, result1], TOOLS, 'Gemini');
+    store.record(p2, { url: URL, leftOut: ['call_1'], reply: { ids: ['call_2'], text: '' } });
+    assert.equal(saveThreadStores(new Map([['Gemini', store]]), file), null);
+
+    const restored = loadThreadStores(file).get('Gemini');
+    const plan = restored.plan([sys, user, assistant1, result1, assistant2, user2], TOOLS, 'Gemini');
+    assert.equal(plan.mode, 'continue');
+    assert.deepEqual(plan.thread.leftOut, ['call_1']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('fromJSON skips threads without an id, a prefix array or a reply object', () => {
   const store = ThreadStore.fromJSON({
     platform: 'Gemini',

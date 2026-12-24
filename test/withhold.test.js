@@ -2,7 +2,16 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { WITHHELD_MARKER, RISKY_LINE_RE, withholdText, withholdMessages, withholdEnabled } = require('../lib/withhold');
+const {
+  WITHHELD_MARKER,
+  LEFT_OUT_NOTE,
+  RISKY_LINE_RE,
+  withholdText,
+  withholdMessages,
+  toolResultIds,
+  leaveOutToolResults,
+  withholdEnabled
+} = require('../lib/withhold');
 
 test('WITHHELD_MARKER is the Thai withheld marker', () => {
   assert.equal(WITHHELD_MARKER, '[ซ่อนโค้ดส่วนที่เกี่ยวกับรหัส/สิทธิ์การเข้าถึง]');
@@ -201,6 +210,52 @@ test('withholdMessages leaves clean messages alone', () => {
   assert.equal(count, 0);
   assert.deepEqual(out, messages);
   assert.notEqual(out, messages);
+});
+
+test('leaveOutToolResults replaces only the outputs with the given ids and never mutates its input', () => {
+  const messages = [
+    { role: 'system', content: 'rules' },
+    { role: 'user', content: 'go' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'call_a' }, { id: 'call_b' }] },
+    { role: 'tool', tool_call_id: 'call_a', content: 'output a' },
+    { role: 'tool', tool_call_id: 'call_b', content: [{ type: 'text', text: 'output b' }] },
+    { role: 'tool', content: 'output without an id' }
+  ];
+  const before = JSON.parse(JSON.stringify(messages));
+  const r = leaveOutToolResults(messages, new Set(['call_b', 'call_x']));
+  assert.equal(r.count, 1);
+  assert.deepEqual(r.messages[4], { role: 'tool', tool_call_id: 'call_b', content: LEFT_OUT_NOTE });
+  for (const i of [0, 1, 2, 3, 5]) assert.equal(r.messages[i], messages[i]);
+  assert.deepEqual(messages, before);
+  assert.equal(leaveOutToolResults(messages, new Set()).count, 0);
+});
+
+test('leaveOutToolResults without ids replaces every output once', () => {
+  const messages = [
+    { role: 'user', content: 'go' },
+    { role: 'tool', tool_call_id: 'call_a', content: 'output a' },
+    { role: 'function', name: 'read', content: 'output b' }
+  ];
+  const r = leaveOutToolResults(messages);
+  assert.equal(r.count, 2);
+  assert.deepEqual(r.messages.map((m) => m.content), ['go', LEFT_OUT_NOTE, LEFT_OUT_NOTE]);
+  assert.equal(leaveOutToolResults(r.messages).count, 0);
+  assert.deepEqual(leaveOutToolResults(null), { messages: null, count: 0 });
+  assert.equal(RISKY_LINE_RE.test(LEFT_OUT_NOTE), false, 'the note itself is never withheld');
+});
+
+test('toolResultIds lists the call ids of the tool outputs', () => {
+  assert.deepEqual(
+    toolResultIds([
+      { role: 'user', content: 'go' },
+      { role: 'tool', tool_call_id: 'call_a', content: 'a' },
+      { role: 'tool', content: 'no id' },
+      null,
+      { role: 'tool', tool_call_id: 'call_b', content: 'b' }
+    ]),
+    ['call_a', 'call_b']
+  );
+  assert.deepEqual(toolResultIds(undefined), []);
 });
 
 test('withholdEnabled is on by default and off for 0|off|false|no|none', () => {

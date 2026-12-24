@@ -1777,6 +1777,19 @@ async function completeChat(payload, options = {}) {
   let logServedModel = null;
   let logBreakdownTokens = null;
   let logThread = null;
+  const saveBlockedPrompts = (err, prompts) => {
+    const file = blockedPrompts.save({
+      source: options.source || 'unknown',
+      platform: logPlatform,
+      model: (typeof modelId === 'string' && modelId) || null,
+      servedModel: logServedModel || (lease && lease.tab && lease.tab.model) || null,
+      thread: logThread || { mode: logPlanMode || 'current' },
+      reasons: Array.isArray(err.answerSkippedReasons) ? err.answerSkippedReasons : Array.isArray(err.reasons) ? err.reasons : [],
+      prompts,
+      attempts: policyBlocks
+    });
+    if (file) console.log(`\x1b[33m[Bridge] blocked prompt saved: ${path.relative(__dirname, file)}\x1b[0m`);
+  };
   try {
     const messages = suggestionsLib.stripQuotaMessages(Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : []);
     const toolChoice = payload.tool_choice;
@@ -1805,6 +1818,14 @@ async function completeChat(payload, options = {}) {
       }
       break;
     }
+    // Tool outputs an earlier policy block made the bridge leave out of this
+    // conversation. The harness still resends them, so every transcript
+    // rebuilt for a new thread leaves them out again.
+    const leftOutIds = new Set((plan.mode === 'continue' && plan.thread.leftOut) || []);
+    const transcript = leftOutIds.size ? withhold.leaveOutToolResults(messages, leftOutIds).messages : messages;
+    // Tool outputs a prompt block can be about: the ones this conversation has
+    // not accepted yet. Null (every one) when no conversation is continued.
+    const unacceptedIds = plan.mode === 'continue' ? new Set(withhold.toolResultIds(plan.newMessages)) : null;
     const asNewThread = (p) => ({ mode: 'new', platform: p.platform, desiredModel: p.desiredModel, keys: p.keys });
     if (plan.mode === 'continue') {
       releaseThread = threadLocks.take(plan.thread.id);
@@ -1866,7 +1887,7 @@ async function completeChat(payload, options = {}) {
     const priorChars = canSkipFull
       ? priorThread.transcriptChars + ((priorThread.reply && priorThread.reply.text) || '').length
       : 0;
-    let fullText = canSkipFull ? '' : promptBuilder.buildFullPrompt(messages, {
+    let fullText = canSkipFull ? '' : promptBuilder.buildFullPrompt(transcript, {
       tools: offeredTools,
       toolChoice,
       toolDoc: TOOL_DOC,
@@ -1920,7 +1941,7 @@ async function completeChat(payload, options = {}) {
     // would be rejected (PROMPT_TOO_LARGE), so start a new thread with a
     // compacted transcript instead of typing the delta into it.
     const limits = compact.contextLimits();
-    let activeMessages = messages;
+    let activeMessages = transcript;
     const buildCompacted = (budget, sourceMessages = activeMessages) => {
       const c = compact.compactMessages(sourceMessages, { budgetChars: budget, toolResultChars: limits.toolResultChars });
       const text = promptBuilder.buildFullPrompt(c.messages, {
@@ -2059,14 +2080,45 @@ async function completeChat(payload, options = {}) {
       logPlanMode = 'new';
       logThread = { mode: 'new', id: null, url: null };
     };
+    // Reply text on the page before a block proves the model had started
+    // answering: the prompt itself passed.
+    const sawReplyText = (err) => typeof err.partialReply === 'string' && err.partialReply.trim().length > 0;
+    // Last resort for a prompt that stays blocked: whatever trips the policy
+    // is not something the bridge recognises, so resend once without the tool
+    // outputs this conversation has not accepted yet. Otherwise the harness
+    // resends the rejected content with every later message and the session
+    // never gets past it. Rethrows `blocked` when there is nothing to leave out.
+    const retryWithoutNewOutputs = async (blocked, extra = '') => {
+      if (!withhold.withholdEnabled() || sawReplyText(blocked)) throw blocked;
+      const left = withhold.leaveOutToolResults(activeMessages, unacceptedIds);
+      if (left.count === 0) throw blocked;
+      policyRetried = true;
+      const blockedPromptCount = typedPrompts.length;
+      for (const id of unacceptedIds || withhold.toolResultIds(messages)) leftOutIds.add(id);
+      switchToNewThread(left.messages, extra);
+      const retryMessage = `${platform} still blocks the prompt; retrying once in a new thread without the ${left.count} tool output(s) it has not accepted yet`;
+      console.log(`\x1b[33m[Bridge] ${retryMessage}\x1b[0m`);
+      logActivity('system', { message: retryMessage });
+      try {
+        const r = await sendOnce();
+        // Kept for diagnosis: the request succeeds, so nothing else saves it.
+        saveBlockedPrompts(blocked, typedPrompts.slice(0, blockedPromptCount));
+        return r;
+      } catch (again) {
+        if (again && again.type === 'content_policy') {
+          again.policyRetried = true;
+          again.likelyReplyBlock = sawReplyText(again);
+          again.leftOutRetry = !again.likelyReplyBlock;
+        }
+        throw again;
+      }
+    };
     const sendPolicyAware = async () => {
       try {
         return await sendOnce();
       } catch (err) {
         if (!err || err.type !== 'content_policy') throw err;
-        // Reply text on the page before the block proves the model had
-        // started answering: the prompt itself passed.
-        const sawReply = typeof err.partialReply === 'string' && err.partialReply.trim().length > 0;
+        const sawReply = sawReplyText(err);
         err.likelyReplyBlock = sawReply || redactModule.isLikelyReplyBlock(err.elapsedMs, policyRetry);
         // Credential-handling code and access-control function identifiers
         // in the prompt (e.g. a pasted file header mentioning a client
@@ -2089,13 +2141,13 @@ async function completeChat(payload, options = {}) {
             try {
               return await sendOnce();
             } catch (again) {
-              if (again && again.type === 'content_policy') {
-                again.policyRetried = true;
-                again.withheldRetry = true;
-              }
-              throw again;
+              if (!again || again.type !== 'content_policy') throw again;
+              again.policyRetried = true;
+              again.withheldRetry = true;
+              return await retryWithoutNewOutputs(again);
             }
           }
+          return await retryWithoutNewOutputs(err);
         }
         if (policyRetried || !policyRetry.enabled || !err.likelyReplyBlock) throw err;
         policyRetried = true;
@@ -2125,7 +2177,7 @@ async function completeChat(payload, options = {}) {
           // code or access-control function identifiers would fail without
           // the withheld lines ever being tried.
           const w = withhold.withholdEnabled() ? withhold.withholdMessages(activeMessages) : { messages: activeMessages, count: 0 };
-          if (wasNewThread && w.count === 0) throw again;
+          if (wasNewThread && w.count === 0) return await retryWithoutNewOutputs(again, hint);
           switchToNewThread(w.count > 0 ? w.messages : activeMessages, hint);
           const retryMessage =
             w.count > 0
@@ -2136,12 +2188,11 @@ async function completeChat(payload, options = {}) {
           try {
             return await sendOnce();
           } catch (third) {
-            if (third && third.type === 'content_policy') {
-              third.policyRetried = true;
-              third.likelyReplyBlock = true;
-              if (w.count > 0) third.withheldRetry = true;
-            }
-            throw third;
+            if (!third || third.type !== 'content_policy') throw third;
+            third.policyRetried = true;
+            third.likelyReplyBlock = true;
+            if (w.count > 0) third.withheldRetry = true;
+            return await retryWithoutNewOutputs(third, hint);
           }
         }
       }
@@ -2330,6 +2381,7 @@ async function completeChat(payload, options = {}) {
         platform,
         desiredModel,
         transcriptChars: fullChars,
+        leftOut: [...leftOutIds],
         reply: { ids: toolCalls.map((c) => c.id), text: content }
       });
       // Keep the on-disk threads in step so a restart continues this
@@ -2419,17 +2471,7 @@ async function completeChat(payload, options = {}) {
       });
     }
     if (typedPrompts.length && err && (err.type === 'content_policy' || err.errorType === 'content_policy')) {
-      const file = blockedPrompts.save({
-        source: options.source || 'unknown',
-        platform: logPlatform,
-        model: (typeof modelId === 'string' && modelId) || null,
-        servedModel: logServedModel || (lease && lease.tab && lease.tab.model) || null,
-        thread: logThread || { mode: logPlanMode || 'current' },
-        reasons: Array.isArray(err.answerSkippedReasons) ? err.answerSkippedReasons : Array.isArray(err.reasons) ? err.reasons : [],
-        prompts: typedPrompts,
-        attempts: policyBlocks
-      });
-      if (file) console.log(`\x1b[33m[Bridge] blocked prompt saved: ${path.relative(__dirname, file)}\x1b[0m`);
+      saveBlockedPrompts(err, typedPrompts);
     }
     // A quota failure closes the platform's quota window in the usage log;
     // flush after the failed line above so the window includes it.

@@ -47,6 +47,14 @@ test('policyBlockNotice includes answerSkippedReasons when present', () => {
   assert.ok(policyBlockNotice({ answerSkippedReasons: [] }).includes('(content_policy).'));
 });
 
+test('policyBlockNotice after a retry without the tool outputs points away from them', () => {
+  const notice = policyBlockNotice({ answerSkippedReasons: ['CUSTOMER_POLICY_VIOLATION'], policyRetried: true, leftOutRetry: true });
+  assert.ok(notice.startsWith('[gemini-bridge] BLOCKED BY GEMINI ENTERPRISE POLICY (content_policy: CUSTOMER_POLICY_VIOLATION). '), notice);
+  assert.match(notice, /without the latest command outputs and it was still blocked/);
+  assert.match(notice, /start a new session/);
+  assert.ok(!notice.includes('\n'), 'notice is one paragraph');
+});
+
 test('policyBlockMode is reply unless BRIDGE_POLICY_BLOCK is exactly error (trimmed, case-insensitive)', () => {
   assert.equal(policyBlockMode({}), 'reply');
   assert.equal(policyBlockMode({ BRIDGE_POLICY_BLOCK: undefined }), 'reply');
@@ -817,14 +825,40 @@ test('a request with nothing risky behaves as before (late block retried into th
   assert.deepEqual(tab.prompts[1].thread, tab.prompts[0].thread, 'the retry stays in the same thread');
 });
 
-test('a withheld retry blocked again reports the withheld retry and happens only once', { timeout: 60000 }, async (t) => {
-  const { WITHHELD_MARKER } = require('../lib/withhold');
+test('a withheld retry blocked again is followed by one retry without the tool outputs, then the notice', { timeout: 60000 }, async (t) => {
+  const { WITHHELD_MARKER, LEFT_OUT_NOTE } = require('../lib/withhold');
   const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '10000', BRIDGE_POLICY_WITHHOLD: '1' });
   t.after(() => stopBridge(bridge));
   const { base, port } = bridge;
   const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s17', [
     { delayMs: 0, block: true },
     { delayMs: 0, block: true },
+    { delayMs: 0, block: true },
+    { text: 'should not be asked' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: RISKY_MESSAGES });
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+  assert.match(r.json.choices[0].message.content, /without the latest command outputs and it was still blocked/);
+  assert.equal(tab.prompts.length, 3, 'one retry of each kind');
+  assert.ok(!tab.prompts[1].text.includes('clientSecret'));
+  assert.ok(tab.prompts[1].text.includes(WITHHELD_MARKER));
+  assert.ok(tab.prompts[1].text.includes('$other = 1;'), 'the withheld retry keeps the rest of the output');
+  assert.equal(tab.prompts[1].thread.mode, 'new');
+  assert.ok(!tab.prompts[2].text.includes('$other = 1;'), 'the last retry carries nothing of the output');
+  assert.ok(tab.prompts[2].text.includes(LEFT_OUT_NOTE));
+  assert.ok(tab.prompts[2].text.includes('summarize the file you read'));
+  assert.equal(tab.prompts[2].thread.mode, 'new');
+});
+
+test('a withheld retry blocked after reply text keeps the tool outputs and reports the withheld retry', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '10000', BRIDGE_POLICY_WITHHOLD: '1' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s26', [
+    { delayMs: 0, block: true },
+    { delayMs: 0, block: true, partialReply: 'The file sets' },
     { text: 'should not be asked' }
   ]);
   t.after(() => tab.ws.close());
@@ -836,10 +870,80 @@ test('a withheld retry blocked again reports the withheld retry and happens only
   assert.match(content, /still blocked/);
   assert.match(content, /without re-reading files that handle credentials or access-control functions/);
   assert.ok(!content.includes('\n'), 'notice is one paragraph');
-  assert.equal(tab.prompts.length, 2, 'only one retry happened');
-  assert.ok(!tab.prompts[1].text.includes('clientSecret'));
-  assert.ok(tab.prompts[1].text.includes(WITHHELD_MARKER));
-  assert.equal(tab.prompts[1].thread.mode, 'new');
+  assert.equal(tab.prompts.length, 2, 'the second prompt itself passed');
+});
+
+test('tool outputs the policy keeps rejecting are left out for good, and only those', { timeout: 60000 }, async (t) => {
+  const fs = require('fs');
+  const os = require('os');
+  const { LEFT_OUT_NOTE } = require('../lib/withhold');
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-blocked-leftout-')), 'blocked');
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '10000', BRIDGE_POLICY_WITHHOLD: '1', BRIDGE_BLOCKED_DIR: dir });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const call = (file) => ({ text: '```tool_call\n' + JSON.stringify({ name: 'read_file', arguments: { path: file } }) + '\n```' });
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s27', [
+    call('a.txt'),
+    call('b.txt'),
+    { delayMs: 0, block: true },
+    { text: 'went on without b' },
+    call('c.txt'),
+    { delayMs: 0, block: true },
+    { text: 'went on without c' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+
+  const tools = [
+    {
+      type: 'function',
+      function: { name: 'read_file', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
+    }
+  ];
+  const messages = [{ role: 'user', content: 'read the files' }];
+  const turn = async (...added) => {
+    messages.push(...added);
+    const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages, tools });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.headers.get('x-bridge-policy-block'), null);
+    const { message } = r.json.choices[0];
+    messages.push(message);
+    return message;
+  };
+  const output = (message, content) => ({ role: 'tool', tool_call_id: message.tool_calls[0].id, content });
+
+  const a = await turn();
+  const b = await turn(output(a, 'content of file a'));
+  const afterB = await turn(output(b, 'content of file b'));
+  assert.equal(afterB.content, 'went on without b');
+  assert.equal(tab.prompts.length, 4, 'nothing to withhold line by line: straight to the retry without the output');
+  assert.notEqual(tab.prompts[2].thread.mode, 'new');
+  assert.ok(tab.prompts[2].text.includes('content of file b'), 'the blocked prompt carried the output');
+  assert.equal(tab.prompts[3].thread.mode, 'new');
+  assert.ok(tab.prompts[3].text.includes('content of file a'), 'outputs the conversation had accepted stay');
+  assert.ok(!tab.prompts[3].text.includes('content of file b'));
+  assert.equal(tab.prompts[3].text.split(LEFT_OUT_NOTE).length - 1, 1);
+
+  // The request succeeded, so the prompt that was blocked is only on disk.
+  await waitFor(base, async () => fs.existsSync(dir) && fs.readdirSync(dir).length === 1, 'blocked prompt file');
+  const saved = fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8');
+  assert.match(saved, /^prompts: +1 /m);
+  assert.ok(saved.includes('content of file b'));
+
+  // The new thread goes on by delta, without the rejected output.
+  const c = await turn({ role: 'user', content: 'now read c' });
+  assert.notEqual(tab.prompts[4].thread.mode, 'new');
+  assert.ok(!tab.prompts[4].text.includes('content of file'));
+
+  // The next block rebuilds the transcript: b stays out although the harness still sends it.
+  const afterC = await turn(output(c, 'content of file c'));
+  assert.equal(afterC.content, 'went on without c');
+  assert.equal(tab.prompts.length, 7);
+  assert.equal(tab.prompts[6].thread.mode, 'new');
+  assert.ok(tab.prompts[6].text.includes('content of file a'));
+  assert.ok(!tab.prompts[6].text.includes('content of file b'));
+  assert.ok(!tab.prompts[6].text.includes('content of file c'));
+  assert.equal(tab.prompts[6].text.split(LEFT_OUT_NOTE).length - 1, 2);
 });
 
 test('extension-reported small elapsedMs overrides a slow wall-clock block and triggers the early withheld retry', { timeout: 60000 }, async (t) => {
@@ -905,8 +1009,8 @@ test('a new-thread request blocked late twice falls back to a third attempt in a
   );
 });
 
-test('a new-thread request whose withheld third attempt is also blocked reports the withheld retry', { timeout: 60000 }, async (t) => {
-  const { WITHHELD_MARKER } = require('../lib/withhold');
+test('a new-thread request blocked late every time ends with one attempt without the tool outputs', { timeout: 60000 }, async (t) => {
+  const { WITHHELD_MARKER, LEFT_OUT_NOTE } = require('../lib/withhold');
   const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '300', BRIDGE_POLICY_WITHHOLD: '1' });
   t.after(() => stopBridge(bridge));
   const { base, port } = bridge;
@@ -917,12 +1021,13 @@ test('a new-thread request whose withheld third attempt is also blocked reports 
   await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
   const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: RISKY_MESSAGES });
   assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
-  const content = r.json.choices[0].message.content;
-  assert.match(content, /already retried once in a new thread with policy-sensitive lines withheld \(credentials and access-control function names\)/);
-  assert.match(content, /still blocked/);
-  assert.equal(tab.prompts.length, 3, 'late block, reply retry, then one withheld attempt');
+  assert.match(r.json.choices[0].message.content, /without the latest command outputs and it was still blocked/);
+  assert.equal(tab.prompts.length, 4, 'late block, reply retry, one withheld attempt, one without the outputs');
   assert.ok(!tab.prompts[2].text.includes('clientSecret'), 'third prompt has the line withheld');
   assert.ok(tab.prompts[2].text.includes(WITHHELD_MARKER), 'third prompt carries the withheld marker');
+  assert.ok(!tab.prompts[3].text.includes('$other = 1;'), 'fourth prompt carries nothing of the output');
+  assert.ok(tab.prompts[3].text.includes(LEFT_OUT_NOTE));
+  assert.ok(tab.prompts[3].text.endsWith(REPLY_BLOCKED_HINT), 'fourth prompt still carries the hint');
 });
 
 test('a proactively compacted conversation keeps its compaction on the withheld retry', { timeout: 60000 }, async (t) => {

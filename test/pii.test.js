@@ -80,6 +80,71 @@ test('leaves long digit runs that fail the Luhn check alone', () => {
   assert.equal(text, 'order 4111111111111112 and last4 1111');
 });
 
+test('masks a card number grouped with dots', () => {
+  const vault = new Map();
+  const { text, count } = maskPii('card 4111.1111.1111.1111 end', vault);
+  assert.equal(count, 1);
+  assert.equal(text, `card ${expectedToken('PII_CARD', '4111.1111.1111.1111')} end`);
+  assert.equal(unmaskPii(text, vault), 'card 4111.1111.1111.1111 end');
+});
+
+test('a quota percentage that reads as a Visa number keeps its first decimals only', () => {
+  // The two lines Gemini Enterprise blocked on 2026-12-24: without its dot,
+  // 45.44065068333333 is a Luhn-valid 16-digit number starting with 4.
+  assert.equal(isCardNumber('4544065068333333'), true);
+  const vault = new Map();
+  const json = '"usedPct": 54.55934931666667,\n"remainingPct": 45.44065068333333,';
+  const { text, count } = maskPii(json, vault);
+  assert.equal(count, 2);
+  assert.equal(
+    text,
+    `"usedPct": 54.5593${expectedToken('PII_NUM', '4931666667')},\n"remainingPct": 45.4406${expectedToken('PII_NUM', '5068333333')},`
+  );
+  assert.ok(!text.includes('PII_CARD'));
+  assert.equal(unmaskPii(text, vault), json);
+});
+
+test('a decimal keeps its exponent, and digits after the dot are not masked as an ID', () => {
+  const vault = new Map();
+  const line = 'p=4.111111111111111e-05 total 100.4567890123456.';
+  const { text, count } = maskPii(line, vault);
+  assert.equal(count, 2);
+  assert.equal(text, `p=4.1111${expectedToken('PII_NUM', '11111111111')}e-05 total 100.4567${expectedToken('PII_NUM', '890123456')}.`);
+  assert.equal(unmaskPii(text, vault), line);
+});
+
+test('leaves other decimals, versions, IP addresses and numeric e-mail names alone', () => {
+  const line = 'pct 10.213363083333334 32.2502545 3.14159, v1.2.3, 192.168.10.254, took 51.709s';
+  assert.deepEqual(maskPii(line, new Map()), { text: line, count: 0 });
+
+  const vault = new Map();
+  const mail = 'to 45.44065068333333@example.com';
+  const { text } = maskPii(mail, vault);
+  assert.equal(text, `to ${expectedToken('PII_EMAIL', '45.44065068333333@example.com')}`);
+  assert.equal(unmaskPii(text, vault), mail);
+});
+
+test('no decimal reads as an ID or card number after masking, and every one is restored', () => {
+  let seed = 20261224;
+  const random = () => {
+    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+    return seed / 0x7fffffff;
+  };
+  let masked = 0;
+  for (let i = 0; i < 20000; i++) {
+    const value = String(random() * 10 ** Math.floor(random() * 12));
+    const vault = new Map();
+    const { text, count } = maskPii(`"v": ${value},`, vault);
+    masked += count;
+    assert.equal(unmaskPii(text, vault), `"v": ${value},`);
+    const [, int, frac = ''] = /^"v": (\d+)(?:\.(\d+))?/.exec(text) || [null, '', ''];
+    for (const digits of [int + frac, frac]) {
+      assert.ok(digits.length !== 13 && !isCardNumber(digits), `${value} -> ${text}`);
+    }
+  }
+  assert.ok(masked > 1000, `only ${masked} masked`);
+});
+
 test('a 13-digit Thai ID is still masked as an ID, not a card', () => {
   const { text } = maskPii('1100500123456', new Map());
   assert.equal(text, expectedToken('PII_ID', '1100500123456'));
