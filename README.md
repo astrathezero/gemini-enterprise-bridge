@@ -117,6 +117,10 @@ Using a normal, visible Chrome tab is the recommended setup: it uses your genuin
 
 > **Built-in Human Safety Mode (enabled by default):** Adds randomized paste jitter (1200–2400 ms), simulated pointer/mouse event sequences, a 1500 ms reading-pace pause between automated tool turns, and output capping in `tools.js` (50 lines / 2000 chars). Pass `--fast` to disable pacing delays.
 
+#### Multiple logins (`--profile`)
+
+Each profile keeps its own cookies and login in `~/.config/gemini-bridge-profile-<name>`, separate from the default profile. Run `./launch-headless.sh --login --profile work2 https://aipass.go.th` once per extra account, then launch each account with `./launch-headless.sh --app --profile work2 <urls>` or `npm run app:enterprise -- --profile work2`. The login is saved in the profile folder and reused on later `--app` or headless launches with the same profile name, so sign in once and close the login window normally (do not press Ctrl+C) so the session is saved. All profiles connect to the same bridge on port 8765; switch accounts by bringing the desired Chrome window to the front, because routing prefers the focused visible tab.
+
 ### 3. Start the Bridge Server
 ```bash
 npm start
@@ -944,7 +948,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `RELAY_FREE_STEP_LIMIT` | calibrated average | Override the free-pool step limit used by the relay soft guard |
 | `RELAY_FREE_TOKEN_LIMIT` | calibrated average | Override the free-pool token limit used by the relay soft guard |
 | `GEMINI_BRIDGE_ENV_FILE` | `~/.config/gemini-bridge/service.env` (macOS), `%APPDATA%\gemini-bridge\service.env` (Windows) | Env file the background service loads at each start |
-| `GEMINI_BRIDGE_PROFILE` | `~/.config/gemini-bridge-profile` | Chrome user-data profile directory used by `launch-headless.sh` (`npm run headless` / `headless:login`) |
+| `GEMINI_BRIDGE_PROFILE` | `~/.config/gemini-bridge-profile` | Chrome user-data profile directory used by `launch-headless.sh` (`npm run headless` / `headless:login`); `--profile <name>` selects a per-login profile directory (`~/.config/gemini-bridge-profile-<name>`) instead |
 | `GEMINI_BRIDGE_DIR` | _(unset)_ | Bridge repo directory for `skills/hydrogen/scripts/query_hydrogen.py` (a candidate directory containing `cli.js` when auto-launching the bridge) |
 | `NODE_BIN` | `command -v node` | macOS `service:install` only: the node binary the LaunchAgent runs |
 

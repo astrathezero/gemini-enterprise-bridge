@@ -6,12 +6,13 @@ set -e
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXT_DIR="$DIR/chrome-extension"
-PROFILE_DIR="${GEMINI_BRIDGE_PROFILE:-$HOME/.config/gemini-bridge-profile}"
 DEFAULT_URL="${GEMINI_BRIDGE_URL:-https://gemini.google.com}"
 
 MODE="headless"
 TARGET_URLS=()
 TABS=1
+PROFILE_NAME=""
+PROFILE_GIVEN=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -35,6 +36,20 @@ while [ "$#" -gt 0 ]; do
       TABS="${1#--tabs=}"
       shift
       ;;
+    --profile)
+      if [ "$#" -lt 2 ]; then
+        echo "Error: --profile requires a name argument."
+        exit 1
+      fi
+      PROFILE_NAME="$2"
+      PROFILE_GIVEN=1
+      shift 2
+      ;;
+    --profile=*)
+      PROFILE_NAME="${1#--profile=}"
+      PROFILE_GIVEN=1
+      shift
+      ;;
     --help|-h)
       MODE="help"
       shift
@@ -50,6 +65,18 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -n "$PROFILE_GIVEN" ]; then
+  case "$PROFILE_NAME" in
+    ''|*[!A-Za-z0-9._-]*)
+      echo "Error: --profile requires a name containing only letters, digits, dot, underscore or hyphen (got: $PROFILE_NAME)"
+      exit 1
+      ;;
+  esac
+  PROFILE_DIR="$HOME/.config/gemini-bridge-profile-$PROFILE_NAME"
+else
+  PROFILE_DIR="${GEMINI_BRIDGE_PROFILE:-$HOME/.config/gemini-bridge-profile}"
+fi
 
 case "$TABS" in
   ''|*[!0-9]*)
@@ -82,6 +109,7 @@ if [ "$MODE" == "help" ]; then
   echo "  --app, -a        Open a dedicated Chrome window with a tab bar (2+ tabs) and the Gemini Bridge extension loaded and visible in the toolbar, with anti-sleep flags (recommended on macOS)"
   echo "  --login, -l      Open visible window once to log into your webchat account"
   echo "  --tabs N         Open N tabs: repeat a single URL N times (default 1; ignored when multiple URLs are given)"
+  echo "  --profile <name> Use a separate login profile directory (\$HOME/.config/gemini-bridge-profile-<name>); each profile has its own login and profile directory, so several profiles can run at once"
   echo "  --help, -h       Display this help message"
   echo ""
   echo "Environment variables:"
@@ -107,6 +135,9 @@ if [ "$MODE" == "help" ]; then
   echo "  ./launch-headless.sh --app https://aipass.go.th    # Dedicated window starting from AI Pass (or pass your full Gemini Enterprise home URL directly)"
   echo "  ./launch-headless.sh --app https://aipass.go.th https://vertexaisearch.cloud.google  # Dedicated window with 2 tabs: AI Pass login + Gemini Enterprise (extension visible)"
   echo "  ./launch-headless.sh --app --tabs 2 https://aipass.go.th  # Dedicated window with 2 tabs (single URL repeated --tabs times)"
+  echo "  # Second login profile (keeps its own cookies/login; run alongside the default profile):"
+  echo "  ./launch-headless.sh --login --profile work2 https://aipass.go.th  # First time: log in the second account into its own profile"
+  echo "  ./launch-headless.sh --app --profile work2 https://aipass.go.th https://vertexaisearch.cloud.google  # Dedicated window for the second profile"
   echo "  ./launch-headless.sh --login https://vertexaisearch.cloud.google  # First time: login"
   echo "  ./launch-headless.sh --app https://vertexaisearch.cloud.google    # Dedicated window (stays active)"
   echo "  ./launch-headless.sh https://vertexaisearch.cloud.google          # Runs invisibly in headless mode"
@@ -259,17 +290,26 @@ KEEP_ALIVE_FLAGS=(
 )
 
 if [ "$MODE" == "login" ]; then
+  PROFILE_ARG=""
+  if [ -n "$PROFILE_NAME" ]; then
+    PROFILE_ARG=" --profile $PROFILE_NAME"
+  fi
   echo "=== Opening Interactive Browser for One-Time Login ==="
   echo "Log into your account (Google Gemini, Gemini Enterprise, ChatGPT, or Claude)."
   echo "For Gemini Enterprise via aipass.go.th, log in on AI Pass, then open Gemini Enterprise after signing in so the session and workspace URL are saved."
   echo "Once logged in, your session is saved to $PROFILE_DIR."
-  echo "Close the window when done, then run './launch-headless.sh --app ${TARGET_URLS[*]}' (or without --app for headless)."
+  echo "Close the window when done, then run './launch-headless.sh --app${PROFILE_ARG} ${TARGET_URLS[*]}' (or without --app for headless)."
   echo ""
-  "$CHROME_BIN" \
+
+  nohup "$CHROME_BIN" \
     --user-data-dir="$PROFILE_DIR" \
     --load-extension="$EXT_DIR" \
     --disable-extensions-except="$EXT_DIR" \
-    "${TARGET_URLS[@]}"
+    "${TARGET_URLS[@]}" > /dev/null 2>&1 &
+
+  CHROME_PID=$!
+  echo "✓ Login window launched (PID: $CHROME_PID)"
+  echo "Close the login window after signing in so the session is saved to $PROFILE_DIR (do not press Ctrl+C)."
   exit 0
 fi
 
