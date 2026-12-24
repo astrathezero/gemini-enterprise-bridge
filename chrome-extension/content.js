@@ -3863,6 +3863,78 @@
     sendRuntimeMessage({ type: 'ENTERPRISE_HOME_URL', platform, url }).catch(() => {});
   }
 
+  // Unlike getSessionState() (which masks the account for HELLO/STATUS), this
+  // reads the full signed-in identity so the auth.cloud.google/select-session
+  // page can remember which account to pick after an overnight token refresh.
+  function extractEnterpriseAccountIdentity() {
+    if (platform !== 'Gemini Enterprise') return null;
+    const elements = [];
+    const push = (el) => {
+      if (el && elements.indexOf(el) === -1) elements.push(el);
+    };
+    push(queryDeep('a[href*="SignOutOptions"]'));
+    push(queryDeep('button[aria-label*="Google Account" i]'));
+    push(queryDeep('button[aria-label*="บัญชี Google" i]'));
+    push(queryDeep('.nav-account-name'));
+    if (!elements.length) return null;
+
+    const attrNames = ['data-identifier', 'data-email', 'data-account-id', 'data-authuser', 'data-session-index'];
+    const firstEmail = (value) => {
+      const match = String(value || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+      return match ? match[0] : '';
+    };
+
+    let label = '';
+    let name = '';
+    let email = '';
+    let id = '';
+    for (const el of elements) {
+      const attrs = {};
+      for (const attr of attrNames) {
+        const value = el.getAttribute ? el.getAttribute(attr) : null;
+        if (value) attrs[attr] = String(value).trim();
+      }
+      const aria = (el.getAttribute && el.getAttribute('aria-label')) || '';
+      const title = (el.getAttribute && el.getAttribute('title')) || '';
+      const text = el.innerText || el.textContent || '';
+      const sources = [aria, title, text].map((value) => String(value).replace(/\s+/g, ' ').trim()).filter(Boolean);
+      const raw = sources.reduce((best, next) => (next.length > best.length ? next : best), '');
+      if (!label && raw) label = raw;
+      if (!email) email = firstEmail(attrs['data-email']) || firstEmail(attrs['data-identifier']) || firstEmail(raw);
+      if (!id) {
+        id =
+          attrs['data-account-id'] ||
+          attrs['data-authuser'] ||
+          (attrs['data-identifier'] && !firstEmail(attrs['data-identifier']) ? attrs['data-identifier'] : '') ||
+          ((raw.match(/\((\d{6,})\)/) || [])[1] || '');
+      }
+      if (!name) {
+        const cleaned = raw
+          .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, ' ')
+          .replace(/\(\s*\d{6,}\s*\)/g, ' ')
+          .replace(/\(\s*\)/g, ' ')
+          .replace(/^(?:google account|บัญชี google)\s*:?\s*/i, '')
+          .replace(/^[-–—:,\s]+|[-–—:,\s]+$/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (cleaned && cleaned.toLowerCase() !== email.toLowerCase()) name = cleaned;
+      }
+    }
+    if (!label && !name && !email && !id) return null;
+    return { label: label || name || email || id, name, email, id };
+  }
+
+  let lastReportedEnterpriseAccount = '';
+  function reportEnterpriseLastAccount() {
+    if (platform !== 'Gemini Enterprise') return;
+    const account = extractEnterpriseAccountIdentity();
+    if (!account) return;
+    const signature = [account.id, account.email, account.name, account.label].join('|');
+    if (signature === lastReportedEnterpriseAccount) return;
+    lastReportedEnterpriseAccount = signature;
+    sendRuntimeMessage({ type: 'ENTERPRISE_LAST_ACCOUNT', platform, account }).catch(() => {});
+  }
+
   function samePath(a, b) {
     try {
       const ua = new URL(a, location.origin);
@@ -4291,6 +4363,7 @@
         })
       );
       reportEnterpriseHomeUrl();
+      reportEnterpriseLastAccount();
       flushOutbox();
       resumePendingPrompt();
     };
@@ -4343,6 +4416,7 @@
       return;
     }
     reportEnterpriseHomeUrl();
+    reportEnterpriseLastAccount();
     const periodicPageError = checkAndReportPageError();
     if (socket && socket.readyState === WebSocket.OPEN) {
       const currentModel = currentAdapter.getModelName();

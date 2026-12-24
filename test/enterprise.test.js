@@ -1061,6 +1061,11 @@ function createContentHarness({
   title = '',
   bodyText = '',
   reattachPreExistingOnInject = false,
+  // Signed-in account fixture: accountTitle may carry an email/id, while the
+  // visible nav text stays a display name.
+  accountName = 'Somporn Jitdee',
+  accountTitle = null,
+  accountId = null,
   // Delay before the submitted prompt's turn renders, so the monitor
   // runs while only the previous answer is on the page.
   newTurnDelayMs = 0
@@ -1094,6 +1099,7 @@ function createContentHarness({
   const windowListeners = {};
   let runtimeOnMessageListener = null;
   let intervalStubCalls = 0;
+  let statusTimerCallback = null;
 
   const ucsApp = new Element('ucs-app');
   const appShadow = ucsApp.attachShadow();
@@ -1497,9 +1503,13 @@ function createContentHarness({
 
     // Signed-in nav account label: a display name, not an email.
     const nav = new Element('nav');
-    const navAccountName = new Element('div', { class: 'nav-account-name', title: 'Somporn Jitdee' });
-    navAccountName.textContent = 'Somporn Jitdee';
-    nav.appendChild(navAccountName);
+    const navAccountEl = new Element('div', {
+      class: 'nav-account-name',
+      title: accountTitle || accountName,
+      ...(accountId ? { 'data-identifier': accountId } : {})
+    });
+    navAccountEl.textContent = accountName;
+    nav.appendChild(navAccountEl);
     appShadow.appendChild(nav);
 
     sendBtn.addEventListener('click', () => {
@@ -1742,12 +1752,14 @@ function createContentHarness({
     // stubIntervals simulates a throttled hidden tab: page intervals are
     // registered but never fire, so only BRIDGE_TICK / mutations can drive
     // waiters and the response monitor.
-    setInterval: stubIntervals
-      ? () => {
-          intervalStubCalls++;
-          return 0;
-        }
-      : setInterval,
+    setInterval: (cb, ms) => {
+      if (ms === 3000) statusTimerCallback = cb;
+      if (stubIntervals) {
+        intervalStubCalls++;
+        return 0;
+      }
+      return setInterval(cb, ms);
+    },
     clearInterval,
     Date,
     Math,
@@ -1795,6 +1807,9 @@ function createContentHarness({
     intervalStubCalls: () => intervalStubCalls,
     sendBridgeTick: () => {
       if (runtimeOnMessageListener) runtimeOnMessageListener({ type: 'BRIDGE_TICK' }, {}, () => {});
+    },
+    fireStatusTimer: () => {
+      if (statusTimerCallback) statusTimerCallback();
     },
     ping: () =>
       new Promise((resolve) => {
@@ -3290,4 +3305,417 @@ test('content.js thread=new: a lingering previous-chat summary reappearing after
   } finally {
     h.cleanup();
   }
+});
+
+/* ---------------- auth.cloud.google/select-session auto-selection ---------------- */
+
+test('manifest.json grants auth.cloud.google host permissions and registers auth-select-session.js as an isolated content script', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
+  assert.ok(manifest.host_permissions.includes('https://auth.cloud.google/*'));
+  assert.ok(manifest.host_permissions.includes('https://*.auth.cloud.google/*'));
+
+  assert.ok(fs.existsSync(path.join(EXT_DIR, 'auth-select-session.js')));
+  const entry = manifest.content_scripts.find((s) => (s.js || []).includes('auth-select-session.js'));
+  assert.ok(entry, 'auth-select-session.js must be registered');
+  assert.equal(entry.world, undefined, 'auth-select-session.js runs in the isolated world');
+  assert.equal(entry.run_at, 'document_idle');
+  assert.ok(entry.matches.includes('https://auth.cloud.google/select-session*'));
+  assert.ok(entry.matches.includes('https://*.auth.cloud.google/select-session*'));
+
+  // Existing registrations stay untouched: content.js first, one MAIN world script.
+  assert.ok(manifest.content_scripts[0].js.includes('content.js'));
+  const mainScripts = manifest.content_scripts.filter((s) => s.world === 'MAIN');
+  assert.equal(mainScripts.length, 1);
+  assert.deepEqual(mainScripts[0].js, ['enterprise-main.js']);
+});
+
+test('background.js stores a normalized ENTERPRISE_LAST_ACCOUNT and validates the sender host', async () => {
+  const h = createBackgroundHarness();
+
+  const reply = await h.sendRuntimeMessage({
+    type: 'ENTERPRISE_LAST_ACCOUNT',
+    platform: 'Gemini Enterprise',
+    account: {
+      label: '  Test User A   user-a@example.com ',
+      name: ' Test User A ',
+      email: ' user-a@example.com ',
+      id: ' 000000000000000000001 ',
+      updatedAt: 111
+    }
+  });
+  assert.equal(reply.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.storageData.enterpriseLastAccount)), {
+    label: 'Test User A user-a@example.com',
+    name: 'Test User A',
+    email: 'user-a@example.com',
+    id: '000000000000000000001',
+    updatedAt: 111
+  });
+
+  const authReply = await h.sendRuntimeMessage(
+    { type: 'ENTERPRISE_LAST_ACCOUNT', account: { name: 'Test User B', email: 'user-b@example.com' } },
+    { tab: { id: 5, url: 'https://auth.cloud.google/select-session' } }
+  );
+  assert.equal(authReply.ok, true);
+  assert.equal(h.storageData.enterpriseLastAccount.name, 'Test User B');
+
+  const enterpriseReply = await h.sendRuntimeMessage(
+    { type: 'ENTERPRISE_LAST_ACCOUNT', account: { name: 'Test User A' } },
+    { tab: { id: 6, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123' } }
+  );
+  assert.equal(enterpriseReply.ok, true);
+  assert.equal(h.storageData.enterpriseLastAccount.name, 'Test User A');
+
+  const untrusted = await h.sendRuntimeMessage(
+    { type: 'ENTERPRISE_LAST_ACCOUNT', account: { name: 'Test User C' } },
+    { tab: { id: 7, url: 'https://example.com/' } }
+  );
+  assert.equal(untrusted.ok, false);
+  assert.equal(h.storageData.enterpriseLastAccount.name, 'Test User A');
+
+  const invalid = await h.sendRuntimeMessage({ type: 'ENTERPRISE_LAST_ACCOUNT', account: { label: '   ' } });
+  assert.equal(invalid.ok, false);
+});
+
+test('content.js reports the unmasked ENTERPRISE_LAST_ACCOUNT while HELLO/STATUS keep the masked account', async () => {
+  const h = createContentHarness({
+    accountName: 'Test User A',
+    accountTitle: 'Test User A (user-a@example.com)',
+    accountId: '000000000000000000001'
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = h.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.ok(hello, 'HELLO frame should be sent');
+    assert.equal(hello.signedIn, true);
+    assert.equal(hello.account, 'us***@example.com');
+    assert.equal(JSON.stringify(hello).includes('user-a@example.com'), false);
+
+    h.fireStatusTimer();
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'STATUS'));
+    const status = h.sentOverWs.find((m) => m.type === 'STATUS');
+    assert.ok(status, 'STATUS frame should be sent');
+    assert.equal(status.account, 'us***@example.com');
+    assert.equal(JSON.stringify(status).includes('user-a@example.com'), false);
+
+    const report = h.runtimeMessages.find((m) => m.type === 'ENTERPRISE_LAST_ACCOUNT');
+    assert.ok(report, 'content script should report the full Enterprise account identity');
+    assert.equal(report.platform, 'Gemini Enterprise');
+    assert.equal(report.account.name, 'Test User A');
+    assert.equal(report.account.email, 'user-a@example.com');
+    assert.equal(report.account.id, '000000000000000000001');
+  } finally {
+    h.cleanup();
+  }
+});
+
+function createAuthSelectHarness({ stored = {}, session = {}, pathname = '/' } = {}) {
+  const { doc, body, Element } = createEnterpriseDomHarness();
+  const main = new Element('main');
+  const list = new Element('ul', { role: 'list' });
+  main.appendChild(list);
+  body.appendChild(main);
+
+  const storageData = { ...stored };
+  const sessionData = { ...session };
+  const clicks = [];
+
+  const chromeMock = {
+    storage: {
+      local: {
+        get: async (keys) => {
+          if (Array.isArray(keys)) {
+            const out = {};
+            for (const key of keys) if (Object.prototype.hasOwnProperty.call(storageData, key)) out[key] = storageData[key];
+            return out;
+          }
+          if (typeof keys === 'string') {
+            return Object.prototype.hasOwnProperty.call(storageData, keys) ? { [keys]: storageData[keys] } : {};
+          }
+          if (keys && typeof keys === 'object') {
+            const out = { ...keys };
+            for (const key of Object.keys(keys)) {
+              if (Object.prototype.hasOwnProperty.call(storageData, key)) out[key] = storageData[key];
+            }
+            return out;
+          }
+          return { ...storageData };
+        },
+        set: async (obj) => {
+          Object.assign(storageData, obj);
+        }
+      }
+    }
+  };
+  const sessionStorageMock = {
+    getItem: (key) => (Object.prototype.hasOwnProperty.call(sessionData, key) ? sessionData[key] : null),
+    setItem: (key, value) => {
+      sessionData[key] = String(value);
+    },
+    removeItem: (key) => {
+      delete sessionData[key];
+    }
+  };
+
+  const ctx = {
+    document: doc,
+    location: { pathname, href: `https://auth.cloud.google${pathname}`, origin: 'https://auth.cloud.google' },
+    chrome: chromeMock,
+    sessionStorage: sessionStorageMock,
+    MutationObserver: class {
+      constructor(callback) {
+        this.callback = callback;
+      }
+      observe() {}
+      disconnect() {}
+      takeRecords() {
+        return [];
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    Date,
+    Math,
+    JSON,
+    URL,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Error,
+    Promise,
+    Set,
+    Map
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(EXT_DIR, 'auth-select-session.js'), 'utf8'), ctx);
+  const api = ctx.__geminiBridgeSelectSession;
+
+  const addAccount = ({ tag = 'li', text = '', attrs = {}, rect = null } = {}) => {
+    const el = new Element(tag, attrs);
+    el.textContent = text;
+    if (rect) el.rect = rect;
+    el.addEventListener('click', () => clicks.push(el));
+    list.appendChild(el);
+    return el;
+  };
+
+  return {
+    doc,
+    body,
+    Element,
+    list,
+    clicks,
+    storageData,
+    sessionData,
+    api,
+    addAccount,
+    run: (opts = {}) =>
+      api.runAutoSelectSession({
+        document: doc,
+        location: { pathname: '/select-session', href: 'https://auth.cloud.google/select-session' },
+        chrome: chromeMock,
+        sessionStorage: sessionStorageMock,
+        MutationObserver: ctx.MutationObserver,
+        timeoutMs: 300,
+        pollIntervalMs: 10,
+        ...opts
+      })
+  };
+}
+
+test('auth-select-session.js parses account identities and rejects non-account action text', () => {
+  const h = createAuthSelectHarness();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(h.api.parseAccountIdentity('Test User A user-a@example.com', { 'data-identifier': '000000000000000000001' }))),
+    {
+      label: 'Test User A user-a@example.com',
+      name: 'Test User A',
+      email: 'user-a@example.com',
+      id: '000000000000000000001'
+    }
+  );
+  assert.equal(h.api.parseAccountIdentity('   ', {}), null);
+  assert.equal(h.api.isNonAccountText('Add another account'), true);
+  assert.equal(h.api.isNonAccountText('Use another account'), true);
+  assert.equal(h.api.isNonAccountText('Sign out'), true);
+  assert.equal(h.api.isNonAccountText('person_add'), true);
+  assert.equal(h.api.isNonAccountText('เพิ่มบัญชีอื่น'), true);
+  assert.equal(h.api.isNonAccountText('ใช้บัญชีอื่น'), true);
+  assert.equal(h.api.isNonAccountText('ลบบัญชี'), true);
+  assert.equal(h.api.isNonAccountText('Test User A'), false);
+});
+
+test('auth-select-session.js matches the remembered account by name, id, and email', async () => {
+  const byName = createAuthSelectHarness({ stored: { enterpriseLastAccount: { name: 'Test User B' } } });
+  byName.addAccount({ text: 'Test User A user-a@example.com' });
+  const namedTarget = byName.addAccount({ text: 'Test User B user-b@example.com' });
+  const nameResult = await byName.run();
+  assert.equal(nameResult.clicked, true);
+  assert.equal(byName.clicks.length, 1);
+  assert.equal(byName.clicks[0], namedTarget);
+
+  const byId = createAuthSelectHarness({ stored: { enterpriseLastAccount: { id: '000000000000000000002' } } });
+  byId.addAccount({ text: 'Test User A', attrs: { 'data-identifier': '000000000000000000001' } });
+  const idTarget = byId.addAccount({ text: 'Test User B', attrs: { 'data-identifier': '000000000000000000002' } });
+  const idResult = await byId.run();
+  assert.equal(idResult.clicked, true);
+  assert.equal(byId.clicks[0], idTarget);
+
+  const byEmail = createAuthSelectHarness({ stored: { enterpriseLastAccount: { email: 'user-b@example.com' } } });
+  byEmail.addAccount({ text: 'Test User A user-a@example.com' });
+  const emailTarget = byEmail.addAccount({ text: 'Test User B user-b@example.com' });
+  const emailResult = await byEmail.run();
+  assert.equal(emailResult.clicked, true);
+  assert.equal(byEmail.clicks[0], emailTarget);
+});
+
+test('auth-select-session.js matches a display-name-only remembered account against multi-line and space-joined cards', async () => {
+  const remembered = { label: 'Test User B', name: 'Test User B', email: '', id: '' };
+
+  const multiline = createAuthSelectHarness({ stored: { enterpriseLastAccount: { ...remembered } } });
+  multiline.addAccount({ text: 'Test User A (000000000000000000001)\ntest-pool/provider\nSigned out' });
+  const multilineTarget = multiline.addAccount({ text: 'Test User B (000000000000000000002)\ntest-pool/provider\nSigned out' });
+  const multilineResult = await multiline.run();
+  assert.equal(multilineResult.clicked, true);
+  assert.equal(multiline.clicks.length, 1);
+  assert.equal(multiline.clicks[0], multilineTarget);
+  assert.equal(multilineResult.account.name, 'Test User B');
+  assert.equal(multilineResult.account.id, '000000000000000000002');
+
+  const joined = createAuthSelectHarness({ stored: { enterpriseLastAccount: { ...remembered } } });
+  joined.addAccount({ text: 'Test User A (000000000000000000001) test-pool/provider Signed out' });
+  const joinedTarget = joined.addAccount({ text: 'Test User B (000000000000000000002) test-pool/provider Signed out' });
+  const joinedResult = await joined.run();
+  assert.equal(joinedResult.clicked, true);
+  assert.equal(joined.clicks.length, 1);
+  assert.equal(joined.clicks[0], joinedTarget);
+  assert.equal(joinedResult.account.name, 'Test User B');
+  assert.equal(joinedResult.account.id, '000000000000000000002');
+});
+
+test('auth-select-session.js falls back to the first account when storage is empty or nothing matches', async () => {
+  const empty = createAuthSelectHarness();
+  const first = empty.addAccount({ text: 'Test User A user-a@example.com' });
+  empty.addAccount({ text: 'Test User B user-b@example.com' });
+  const emptyResult = await empty.run();
+  assert.equal(emptyResult.clicked, true);
+  assert.equal(empty.clicks[0], first);
+  // Nothing remembered yet: the chosen account is stored for the next refresh.
+  assert.equal(empty.storageData.enterpriseLastAccount.name, 'Test User A');
+  assert.equal(empty.storageData.enterpriseLastAccount.email, 'user-a@example.com');
+
+  const noMatch = createAuthSelectHarness({ stored: { enterpriseLastAccount: { name: 'Test User C' } } });
+  const fallback = noMatch.addAccount({ text: 'Test User A user-a@example.com' });
+  noMatch.addAccount({ text: 'Test User B user-b@example.com' });
+  const noMatchResult = await noMatch.run();
+  assert.equal(noMatchResult.clicked, true);
+  assert.equal(noMatch.clicks[0], fallback);
+  // An existing remembered account is never overwritten by a fallback pick.
+  assert.equal(noMatch.storageData.enterpriseLastAccount.name, 'Test User C');
+});
+
+test('auth-select-session.js skips Add another account / person_add rows', async () => {
+  const h = createAuthSelectHarness();
+  h.addAccount({ text: 'Add another account', attrs: { 'data-identifier': 'add-more' } });
+  h.addAccount({ text: 'person_add Add another account' });
+  const real = h.addAccount({ text: 'Test User A user-a@example.com' });
+
+  const candidates = h.api.findAccountCandidates(h.doc);
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].element, real);
+
+  const result = await h.run();
+  assert.equal(result.clicked, true);
+  assert.equal(h.clicks[0], real);
+});
+
+test('auth-select-session.js respects autoSelectSession:false and autoRefreshOnError:false', async () => {
+  const disabled = createAuthSelectHarness({ stored: { autoSelectSession: false } });
+  disabled.addAccount({ text: 'Test User A user-a@example.com' });
+  const disabledResult = await disabled.run();
+  assert.equal(disabledResult.clicked, false);
+  assert.equal(disabledResult.reason, 'auto-select-disabled');
+  assert.equal(disabled.clicks.length, 0);
+
+  const errorRefreshOff = createAuthSelectHarness({ stored: { autoRefreshOnError: false } });
+  errorRefreshOff.addAccount({ text: 'Test User A user-a@example.com' });
+  const refreshResult = await errorRefreshOff.run();
+  assert.equal(refreshResult.clicked, false);
+  assert.equal(refreshResult.reason, 'auto-refresh-disabled');
+  assert.equal(errorRefreshOff.clicks.length, 0);
+});
+
+test('auth-select-session.js enforces the anti-loop attempt cap and one click per page load', async () => {
+  const now = Date.now();
+  const capped = createAuthSelectHarness({
+    session: {
+      'geminiBridge.selectSessionAttempt': JSON.stringify({
+        url: 'https://auth.cloud.google/select-session',
+        attempts: [now, now, now]
+      })
+    }
+  });
+  capped.addAccount({ text: 'Test User A user-a@example.com' });
+  const cappedResult = await capped.run();
+  assert.equal(cappedResult.clicked, false);
+  assert.equal(cappedResult.reason, 'attempt-cap');
+  assert.equal(capped.clicks.length, 0);
+
+  const once = createAuthSelectHarness();
+  once.addAccount({ text: 'Test User A user-a@example.com' });
+  const firstRun = await once.run();
+  assert.equal(firstRun.clicked, true);
+  const secondRun = await once.run();
+  assert.equal(secondRun.clicked, false);
+  assert.equal(secondRun.reason, 'already-clicked');
+  assert.equal(once.clicks.length, 1);
+  const attempts = JSON.parse(once.sessionData['geminiBridge.selectSessionAttempt']);
+  assert.equal(attempts.attempts.length, 1);
+});
+
+test('auth-select-session.js waits for async DOM rendering before clicking', async () => {
+  const h = createAuthSelectHarness();
+  const pending = h.run({ timeoutMs: 500, pollIntervalMs: 10 });
+  setTimeout(() => h.addAccount({ text: 'Test User A user-a@example.com' }), 30);
+  const result = await pending;
+  assert.equal(result.clicked, true);
+  assert.equal(h.clicks.length, 1);
+});
+
+test('auth-select-session.js only acts on /select-session and updates the remembered account on manual clicks', async () => {
+  const elsewhere = createAuthSelectHarness();
+  elsewhere.addAccount({ text: 'Test User A user-a@example.com' });
+  const elsewhereResult = await elsewhere.run({
+    location: { pathname: '/oauth2/auth', href: 'https://auth.cloud.google/oauth2/auth' }
+  });
+  assert.equal(elsewhereResult.clicked, false);
+  assert.equal(elsewhereResult.reason, 'not-select-session');
+  assert.equal(elsewhere.clicks.length, 0);
+
+  const manual = createAuthSelectHarness({ stored: { enterpriseLastAccount: { name: 'Test User A' } } });
+  manual.addAccount({ text: 'Test User A user-a@example.com' });
+  const second = manual.addAccount({ text: 'Test User B user-b@example.com' });
+  const manualResult = await manual.run();
+  assert.equal(manualResult.clicked, true);
+  manual.doc.dispatchEvent({ type: 'click', target: second });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(manual.storageData.enterpriseLastAccount.name, 'Test User B');
+  assert.equal(manual.storageData.enterpriseLastAccount.email, 'user-b@example.com');
+});
+
+test('auth-select-session.js keeps only the tightest target when account matches are nested', () => {
+  const h = createAuthSelectHarness();
+  const wrapper = new h.Element('div', { role: 'button' });
+  const inner = new h.Element('button');
+  inner.textContent = 'Test User A user-a@example.com';
+  wrapper.appendChild(inner);
+  h.list.appendChild(wrapper);
+
+  const candidates = h.api.findAccountCandidates(h.doc);
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].element, inner);
 });

@@ -13,6 +13,7 @@ const DEFAULTS = {
   autoReopen: false,
   idleRefreshMinutes: 30,
   autoRefreshOnError: true,
+  autoSelectSession: true,
   platform: 'Gemini'
 };
 
@@ -48,6 +49,7 @@ const PLATFORM_MATCHES = {
 const WEBCHAT_MATCHES = Object.values(PLATFORM_MATCHES).flat();
 
 const ENTERPRISE_HOME_KEY = 'enterpriseHomeUrl';
+const ENTERPRISE_LAST_ACCOUNT_KEY = 'enterpriseLastAccount';
 
 function isEnterpriseHost(hostname) {
   const h = String(hostname || '').toLowerCase();
@@ -57,6 +59,27 @@ function isEnterpriseHost(hostname) {
     h === 'vertexaisearch.cloud.google.com' ||
     h.endsWith('.vertexaisearch.cloud.google.com')
   );
+}
+
+function isEnterpriseAccountHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return isEnterpriseHost(h) || h === 'auth.cloud.google' || h.endsWith('.auth.cloud.google');
+}
+
+/** Normalizes the stored identity of the most recently signed-in Enterprise account. */
+function normalizeEnterpriseAccount(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const clean = (value) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '');
+  const updatedAt = Number(raw.updatedAt);
+  const account = {
+    label: clean(raw.label),
+    name: clean(raw.name),
+    email: clean(raw.email),
+    id: clean(raw.id),
+    updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now()
+  };
+  if (!account.label && !account.name && !account.email && !account.id) return null;
+  return account;
 }
 
 /** Normalizes to <origin>[/u/N][/us|/eu|/global]/home/cid/<cid> (no query, no /r/session/... suffix). */
@@ -1103,6 +1126,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     Promise.resolve(chrome.storage.local.set({ [ENTERPRISE_HOME_KEY]: normalized }))
       .then(() => sendResponse({ ok: true, url: normalized }))
+      .catch((err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) }));
+    return true;
+  }
+
+  if (message.type === 'ENTERPRISE_LAST_ACCOUNT') {
+    const senderUrl = sender && sender.tab && sender.tab.url;
+    if (senderUrl && !isEnterpriseAccountHost(hostnameOf(senderUrl))) {
+      sendResponse({ ok: false, error: 'Untrusted sender host' });
+      return false;
+    }
+    const account = normalizeEnterpriseAccount(message.account);
+    if (!account) {
+      sendResponse({ ok: false, error: 'Invalid Enterprise account' });
+      return false;
+    }
+    Promise.resolve(chrome.storage.local.set({ [ENTERPRISE_LAST_ACCOUNT_KEY]: account }))
+      .then(() => sendResponse({ ok: true, account }))
       .catch((err) => sendResponse({ ok: false, error: String(err && err.message ? err.message : err) }));
     return true;
   }

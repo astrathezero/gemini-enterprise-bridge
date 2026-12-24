@@ -19,6 +19,8 @@
     "https://chat.openai.com/*",
     "https://claude.ai/*",
     "https://de.aipass.net/*",
+    "https://auth.cloud.google/*",
+    "https://*.auth.cloud.google/*",
     "http://localhost/*",
     "http://127.0.0.1/*"
   ],
@@ -53,6 +55,14 @@
       "js": ["enterprise-main.js"],
       "run_at": "document_idle",
       "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://auth.cloud.google/select-session*",
+        "https://*.auth.cloud.google/select-session*"
+      ],
+      "js": ["auth-select-session.js"],
+      "run_at": "document_idle"
     }
   ]
 }
