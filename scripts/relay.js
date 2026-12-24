@@ -31,6 +31,9 @@ const {
   parseVerdict,
   assistantTextAfterLastUser,
   stripMarkers,
+  codeReport,
+  isRateLimitOrQuotaError,
+  parseDurationMs,
   capHead,
   capTail,
   makeTitle,
@@ -228,8 +231,23 @@ async function runAgent({ provider, mode, cwd, title, timeout, prompt }) {
       throw new Error(`paseo run (${title}) returned no agent id: ${capTail(out.trim(), 500)}`);
     }
     activeAgentId = id;
-    if (status && !['completed', 'idle', 'done', 'success'].includes(String(status).toLowerCase())) {
-      throw new Error(`agent ${id} finished with status "${status}" instead of completed`);
+    const state = String(status || '').toLowerCase();
+    if (state === 'timeout') {
+      const err = new Error(`agent ${id} is still running after ${timeout}`);
+      err.stillRunning = true;
+      err.agentId = id;
+      throw err;
+    }
+    if (state && !['completed', 'idle', 'done', 'success'].includes(state)) {
+      // "permission": it waits for an answer nobody gives here, for example to
+      // the bridge's quota question. Stop it, or it could go on later beside
+      // the next model, and pass on what it said.
+      let said = '';
+      if (state === 'permission') {
+        said = capTail((await agentAssistantText(id, cwd).catch(() => '')).trim(), 500);
+        await paseo(['stop', id], { cwd }).catch(() => {});
+      }
+      throw new Error(`agent ${id} finished with status "${status}" instead of completed${said ? `: ${said}` : ''}`);
     }
     const reportedError = parsed
       ? [parsed.error, parsed.lastError].find((value) => typeof value === 'string' && value.trim())
@@ -323,17 +341,93 @@ async function openEditor(file) {
 
 // --- test command ----------------------------------------------------------
 
-function runShellCommand(command, cwd) {
+// A time limit kills the whole process group, so nothing it started stays behind.
+function runShellCommand(command, cwd, timeoutMs = 0) {
   return new Promise((resolve) => {
-    const child = spawn(command, { cwd, shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, { cwd, shell: true, detached: timeoutMs > 0, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
+    let timedOut = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+        }, timeoutMs)
+      : null;
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { out += chunk; });
     child.stderr.on('data', (chunk) => { out += chunk; });
-    child.on('error', (err) => resolve({ code: 1, output: String(err && err.message || err) }));
-    child.on('close', (code) => resolve({ code: code === null ? 1 : code, output: out }));
+    child.on('error', (err) => {
+      if (timer) clearTimeout(timer);
+      resolve({ code: 1, output: String(err && err.message || err) });
+    });
+    child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      if (timedOut) resolve({ code: 124, output: `${out}\n[stopped after ${Math.round(timeoutMs / 1000)}s]` });
+      else resolve({ code: code === null ? 1 : code, output: out });
+    });
   });
+}
+
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// What the work tree holds before the coder starts, so the report shows only
+// what this run changed: a commit object of the tracked files (`git stash
+// create` changes nothing), and size and time of the untracked ones.
+async function snapshotWorkTree(cwd) {
+  const inside = (await git(['rev-parse', '--is-inside-work-tree'], cwd)).trim();
+  if (inside !== 'true') return { isGit: false };
+  const stash = (await git(['stash', 'create'], cwd)).trim();
+  const base = stash || 'HEAD';
+  const rawUntracked = await git(['ls-files', '--others', '--exclude-standard', '-z'], cwd);
+  const untracked = new Map();
+  for (const rel of rawUntracked.split('\0').filter(Boolean)) {
+    try {
+      const st = fs.statSync(path.join(cwd, rel));
+      untracked.set(rel, { size: st.size, mtimeMs: st.mtimeMs });
+    } catch {
+      // ignore unreadable entry
+    }
+  }
+  return { isGit: true, base, untracked };
+}
+
+// A bigger new file is data or a build result, not code to review.
+const MAX_NEW_FILE_BYTES = 100 * 1024;
+
+async function collectWorkTreeDiff(snapshot, cwd) {
+  if (!snapshot || !snapshot.isGit) {
+    return { diffStat: '', newFiles: [], diff: 'Not a git repository; diff unavailable.' };
+  }
+  const diffStat = (await git(['diff', '--stat', snapshot.base], cwd)).trim();
+  let diff = await git(['diff', snapshot.base], cwd);
+  const rawUntracked = await git(['ls-files', '--others', '--exclude-standard', '-z'], cwd);
+  const newFiles = [];
+  for (const rel of rawUntracked.split('\0').filter(Boolean)) {
+    let st;
+    try {
+      st = fs.statSync(path.join(cwd, rel));
+    } catch {
+      continue;
+    }
+    const prev = snapshot.untracked.get(rel);
+    if (!prev || prev.size !== st.size || prev.mtimeMs !== st.mtimeMs) {
+      const shown = st.size <= MAX_NEW_FILE_BYTES;
+      newFiles.push(`${rel} (${prev ? 'untracked, changed' : 'new'}${shown ? '' : `, ${Math.round(st.size / 1024)} KB, not shown`})`);
+      if (!shown) continue;
+      const fileDiff = await git(['diff', '--no-index', '--', '/dev/null', rel], cwd);
+      if (fileDiff) {
+        diff += (diff && !diff.endsWith('\n') ? '\n' : '') + fileDiff;
+      }
+    }
+  }
+  return { diffStat, newFiles, diff };
 }
 
 async function collectTestResult(testCommand, cwd) {
@@ -511,6 +605,9 @@ async function resolveFreeStatsUsage() {
 // --- main flow -------------------------------------------------------------
 
 async function main(argv) {
+  // `npm --prefix <bridge> run relay` hands the prefix on to the check command,
+  // where it would mean "global packages live in the bridge folder".
+  if (process.env.npm_lifecycle_event === 'relay') delete process.env.npm_config_prefix;
   const envNow = process.env.RELAY_NOW_ISO ? new Date(process.env.RELAY_NOW_ISO) : null;
   const now = envNow && !Number.isNaN(envNow.getTime()) ? envNow : new Date();
   let opts;
@@ -533,96 +630,31 @@ async function main(argv) {
     return 1;
   }
 
-  // 1. Preflight: a gemini-bridge planner needs the bridge + an Enterprise tab.
-  if (isGeminiBridgeProvider(opts.planner)) {
-    console.log(`[preflight] checking bridge at ${bridgeStatusUrl(opts.bridge)}…`);
-    try {
-      await checkBridge(opts.bridge);
-    } catch (err) {
-      console.error(`relay: ${err.message}`);
-      return 1;
+  // In code-only mode stdout holds the report and nothing else.
+  const note = opts.codeOnly ? console.error : console.log;
+  let planner = null;
+  let plan;
+  let planPath = null;
+  let coderTitle;
+  let coderPromptText;
+  let workTreeSnapshot = null;
+
+  if (opts.codeOnly) {
+    plan = opts.task === '-' ? await readStdin() : opts.task;
+    if (!String(plan || '').trim()) {
+      console.error('relay: empty plan');
+      return 2;
     }
-    console.log('[preflight] bridge up, Gemini Enterprise tab connected');
-  }
-
-  // 2. Plan.
-  const stopPlanProgress = startProgress(`[1/4] planning with ${shortModel(opts.planner)}…`);
-  activeAgentId = null;
-  let planner;
-  try {
-    planner = await runAgent({
-      provider: opts.planner,
-      mode: 'plan',
-      cwd,
-      title: makeTitle('plan', opts.task),
-      timeout: opts.timeout,
-      prompt: plannerPrompt(opts.task)
-    });
-  } catch (err) {
-    stopPlanProgress();
-    console.error(`relay: planning failed: ${err.message}`);
-    return 1;
-  }
-  stopPlanProgress();
-  console.log(`[1/4] planner agent: ${planner.id}`);
-
-  let assistantText;
-  try {
-    assistantText = await agentAssistantText(planner.id, cwd);
-  } catch (err) {
-    console.error(`relay: could not read planner logs (${planner.id}): ${err.message}`);
-    return 1;
-  }
-  let plan = extractPlan(assistantText);
-  if (!plan) {
-    console.error(`relay: planner ${planner.id} produced no plan (empty assistant reply). Logs: paseo logs ${planner.id}`);
-    return 1;
-  }
-
-  // 3. Save + show.
-  ensureGitignore(cwd);
-  const plansDir = path.join(cwd, '.bridge', 'plans');
-  fs.mkdirSync(plansDir, { recursive: true });
-  const planPath = path.join(plansDir, `${formatTimestamp()}.md`);
-  const writePlanFile = (currentPlan) =>
-    fs.writeFileSync(planPath, planFileContent({ task: opts.task, plannerId: planner.id, plan: currentPlan }));
-  writePlanFile(plan);
-
-  console.log(`\n--- plan (${planPath}) ---\n${plan}\n--- end plan ---`);
-  console.log(`Plan saved to ${planPath}`);
-
-  if (opts.planOnly) {
-    await printSummary({ plannerId: planner.id, coderId: null, verdict: null, planPath, cwd, note: 'plan only (coder not called)' });
-    return 0;
-  }
-
-  if (!opts.yes) {
-    for (;;) {
-      const answer = await ask('Send this plan to the coder? [y/N/e] ');
-      const choice = answer.toLowerCase();
-      if (choice === 'y' || choice === 'yes') break;
-      if (choice === 'e') {
-        try {
-          await openEditor(planPath);
-        } catch (err) {
-          console.error(`relay: editor failed: ${err.message}`);
-          continue;
-        }
-        const edited = extractPlanFromFile(fs.readFileSync(planPath, 'utf8'));
-        if (!edited) {
-          console.error('relay: edited plan is empty; keeping the previous plan text');
-          writePlanFile(plan);
-        } else {
-          plan = edited;
-          writePlanFile(plan);
-        }
-        console.log(`\n--- edited plan ---\n${plan}\n--- end plan ---`);
-        continue;
-      }
-      console.log('Not sent. Plan kept at ' + planPath);
-      await printSummary({ plannerId: planner.id, coderId: null, verdict: null, planPath, cwd, note: 'coder not called (declined)' });
-      return 0;
-    }
+    const titleSource = opts.title || plan.split(/\r?\n/).find((line) => line.trim()) || '';
+    coderTitle = makeTitle('code', titleSource);
+    coderPromptText = coderPrompt('', plan);
+    workTreeSnapshot = await snapshotWorkTree(cwd);
+  } else {
+    const planResult = await makePlan(opts, cwd);
+    if (planResult.exitCode !== undefined) return planResult.exitCode;
+    ({ planner, plan, planPath } = planResult);
+    coderTitle = makeTitle('code', opts.task);
+    coderPromptText = coderPrompt(opts.task, plan);
   }
 
   // 4. Code.
@@ -653,12 +685,12 @@ async function main(argv) {
         parts.push(`burn rate ${burnRate === null ? 'none' : `${burnRate.toFixed(2)}%/day`}`);
         parts.push(`weekly ${weekly ? `${weekly.remainingPct.toFixed(1)}% remaining` : 'unavailable'}`);
         parts.push(`${MONTHLY_RESERVE_PCT}% monthly reserve floor kept (usable ${usablePct.toFixed(1)}%)`);
-        console.log(`${parts.join(', ')} -> ${zone} chain`);
+        note(`${parts.join(', ')} -> ${zone} chain`);
       } else {
-        console.log('[2/4] OpenCode Go monthly quota unavailable; using time-based chain');
+        note('[2/4] OpenCode Go monthly quota unavailable; using time-based chain');
       }
     } catch (err) {
-      console.log(`[2/4] OpenCode Go quota check failed (${err && err.message ? err.message : err}); using time-based chain`);
+      note(`[2/4] OpenCode Go quota check failed (${err && err.message ? err.message : err}); using time-based chain`);
       zone = 'green';
     }
     const chain = coderChainForZone({ now, zone });
@@ -667,8 +699,6 @@ async function main(argv) {
     opts.coderFallbacks = [...chain.fallbacks];
   }
   activeAgentId = null;
-  const coderTitle = makeTitle('code', opts.task);
-  const coderPromptText = coderPrompt(opts.task, plan);
 
   let fallbackChain;
   if (Array.isArray(opts.coderFallbacks)) {
@@ -686,6 +716,7 @@ async function main(argv) {
 
   let stopCodeProgress = null;
   const beginCodeProgress = (provider) => {
+    if (opts.codeOnly) return;
     if (stopCodeProgress) stopCodeProgress();
     stopCodeProgress = startProgress(`[2/4] coding with ${shortModel(provider)}…`);
   };
@@ -697,8 +728,12 @@ async function main(argv) {
   };
 
   let coder = null;
+  let coderProvider = null;
+  let coderSeconds = 0;
   const failures = [];
   const exhaustedPools = new Set();
+  const totalBudgetMs = opts.codeOnly ? (parseDurationMs(opts.timeout) || 14 * 60 * 1000) : null;
+  const deadlineMs = totalBudgetMs ? Date.now() + totalBudgetMs : null;
 
   // Free pool state for this UTC day: a pool exhausted earlier today (or
   // soft-guarded from opencode stats) is skipped from the start. The state
@@ -741,14 +776,16 @@ async function main(argv) {
       attempts.length = 0;
       attempts.push(...merged);
       if (added > 0) {
-        console.log(`[2/4] configured coders failed; trying ${added} free opencode model(s)…`);
+        note(`[2/4] configured coders failed; trying ${added} free opencode model(s)…`);
       }
       continue;
     }
     const provider = attempts[index++];
     const pool = freePool(provider);
     const modelEntry = freeState.exhaustedModels && freeState.exhaustedModels[provider];
-    const skipReason = pool && exhaustedPools.has(pool)
+    // A coder the caller named is always tried, whatever was recorded earlier.
+    const named = opts.coderExplicit && provider === opts.coder;
+    const skipReason = named ? null : pool && exhaustedPools.has(pool)
       ? `${pool} free usage limit reached`
       : isModelExhausted(freeState, provider, now)
         ? `model exhausted${modelEntry && modelEntry.until ? ` until ${modelEntry.until}` : ''}`
@@ -759,8 +796,8 @@ async function main(argv) {
       continue;
     }
     // Hydrogen soft cap: skip to Paid Go once the rolling 24h sent tokens
-    // reach the cap (an explicitly requested Hydrogen coder bypasses it).
-    if (provider === CODER_HYDROGEN && !(opts.coderExplicit && opts.coder === CODER_HYDROGEN)) {
+    // reach the cap.
+    if (provider === CODER_HYDROGEN && !named) {
       const usage = hydrogenUsage24h(readBridgeUsageLog(), now);
       const limit = envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT') || HYDROGEN_SOFT_CAP_TOKENS;
       const guard = shouldSoftGuardHydrogen({ sentTokens: usage.sentTokens, limit });
@@ -774,18 +811,30 @@ async function main(argv) {
       }
     }
     beginCodeProgress(provider);
+    const attemptStarted = Date.now();
+    const attemptTimeout = opts.codeOnly
+      ? `${Math.max(60, Math.ceil((deadlineMs - Date.now()) / 1000))}s`
+      : opts.timeout;
     try {
       coder = await runAgent({
         provider,
         mode: 'build',
         cwd,
         title: coderTitle,
-        timeout: opts.timeout,
+        timeout: attemptTimeout,
         prompt: coderPromptText
       });
+      coderProvider = provider;
+      coderSeconds = Math.round((Date.now() - attemptStarted) / 1000);
       break;
     } catch (err) {
       endCodeProgress();
+      if (err && err.stillRunning) {
+        const runningId = err.agentId || activeAgentId || 'unknown';
+        console.error(`relay: coder ${runningId} is still running (status: timeout); do not start another coder`);
+        console.error(`relay: wait for it with: paseo wait ${runningId} --timeout 840`);
+        return 3;
+      }
       failures.push({ provider, error: err });
       console.error(`relay: coding with ${provider} failed: ${err.message}`);
       if (isFreeUsageLimitError(err.message) && pool) {
@@ -794,6 +843,13 @@ async function main(argv) {
           now,
           usage: statsUsage && statsUsage[pool],
           provider,
+          reason: err.message
+        });
+        writeFreeState(freeStateFile, freeState);
+      } else if (pool && isRateLimitOrQuotaError(err.message)) {
+        freeState = recordModelExhausted(freeState, provider, {
+          now,
+          until: '1h',
           reason: err.message
         });
         writeFreeState(freeStateFile, freeState);
@@ -808,7 +864,7 @@ async function main(argv) {
       }
       if (index < attempts.length) {
         const next = attempts[index];
-        console.log(`[2/4] retrying coding with fallback ${shortModel(next)} (${next})…`);
+        note(`[2/4] retrying coding with fallback ${shortModel(next)} (${next})…`);
       }
     }
   }
@@ -818,6 +874,31 @@ async function main(argv) {
       `relay: coding failed (${failures.map((f) => `${f.provider}: ${f.error.message}`).join('; ')})`
     );
     return 1;
+  }
+  if (opts.codeOnly) {
+    let check = null;
+    if (opts.testCommand) {
+      const res = await runShellCommand(opts.testCommand, cwd, 4 * 60 * 1000);
+      check = { command: opts.testCommand, code: res.code, output: res.output };
+    }
+    let summary = '';
+    try {
+      summary = stripMarkers(await agentAssistantText(coder.id, cwd));
+    } catch {
+      summary = '';
+    }
+    const { diffStat, newFiles, diff } = await collectWorkTreeDiff(workTreeSnapshot, cwd);
+    console.log(codeReport({
+      provider: coderProvider,
+      agentId: coder.id,
+      seconds: coderSeconds,
+      diffStat,
+      newFiles,
+      check,
+      summary,
+      diff
+    }));
+    return check && check.code !== 0 ? 1 : 0;
   }
   console.log(`[2/4] coder agent: ${coder.id}`);
 
@@ -873,6 +954,102 @@ async function main(argv) {
   await printSummary({ plannerId: planner.id, coderId: coder.id, verdict, planPath, cwd });
   if (opts.review && verdict !== 'APPROVED') return 1;
   return 0;
+}
+
+async function makePlan(opts, cwd) {
+  // 1. Preflight: a gemini-bridge planner needs the bridge + an Enterprise tab.
+  if (isGeminiBridgeProvider(opts.planner)) {
+    console.log(`[preflight] checking bridge at ${bridgeStatusUrl(opts.bridge)}…`);
+    try {
+      await checkBridge(opts.bridge);
+    } catch (err) {
+      console.error(`relay: ${err.message}`);
+      return { exitCode: 1 };
+    }
+    console.log('[preflight] bridge up, Gemini Enterprise tab connected');
+  }
+
+  // 2. Plan.
+  const stopPlanProgress = startProgress(`[1/4] planning with ${shortModel(opts.planner)}…`);
+  activeAgentId = null;
+  let planner;
+  try {
+    planner = await runAgent({
+      provider: opts.planner,
+      mode: 'plan',
+      cwd,
+      title: makeTitle('plan', opts.task),
+      timeout: opts.timeout,
+      prompt: plannerPrompt(opts.task)
+    });
+  } catch (err) {
+    stopPlanProgress();
+    console.error(`relay: planning failed: ${err.message}`);
+    return { exitCode: 1 };
+  }
+  stopPlanProgress();
+  console.log(`[1/4] planner agent: ${planner.id}`);
+
+  let assistantText;
+  try {
+    assistantText = await agentAssistantText(planner.id, cwd);
+  } catch (err) {
+    console.error(`relay: could not read planner logs (${planner.id}): ${err.message}`);
+    return { exitCode: 1 };
+  }
+  let plan = extractPlan(assistantText);
+  if (!plan) {
+    console.error(`relay: planner ${planner.id} produced no plan (empty assistant reply). Logs: paseo logs ${planner.id}`);
+    return { exitCode: 1 };
+  }
+
+  // 3. Save + show.
+  ensureGitignore(cwd);
+  const plansDir = path.join(cwd, '.bridge', 'plans');
+  fs.mkdirSync(plansDir, { recursive: true });
+  const planPath = path.join(plansDir, `${formatTimestamp()}.md`);
+  const writePlanFile = (currentPlan) =>
+    fs.writeFileSync(planPath, planFileContent({ task: opts.task, plannerId: planner.id, plan: currentPlan }));
+  writePlanFile(plan);
+
+  console.log(`\n--- plan (${planPath}) ---\n${plan}\n--- end plan ---`);
+  console.log(`Plan saved to ${planPath}`);
+
+  if (opts.planOnly) {
+    await printSummary({ plannerId: planner.id, coderId: null, verdict: null, planPath, cwd, note: 'plan only (coder not called)' });
+    return { exitCode: 0 };
+  }
+
+  if (!opts.yes) {
+    for (;;) {
+      const answer = await ask('Send this plan to the coder? [y/N/e] ');
+      const choice = answer.toLowerCase();
+      if (choice === 'y' || choice === 'yes') break;
+      if (choice === 'e') {
+        try {
+          await openEditor(planPath);
+        } catch (err) {
+          console.error(`relay: editor failed: ${err.message}`);
+          continue;
+        }
+        const edited = extractPlanFromFile(fs.readFileSync(planPath, 'utf8'));
+        if (!edited) {
+          console.error('relay: edited plan is empty; keeping the previous plan text');
+          writePlanFile(plan);
+        } else {
+          plan = edited;
+          writePlanFile(plan);
+        }
+        console.log(`\n--- edited plan ---\n${plan}\n--- end plan ---`);
+        continue;
+      }
+      console.log('Not sent. Plan kept at ' + planPath);
+      await printSummary({ plannerId: planner.id, coderId: null, verdict: null, planPath, cwd, note: 'coder not called (declined)' });
+      return { exitCode: 0 };
+    }
+  }
+
+  return { planner, plan, planPath };
 }
 
 async function printSummary({ plannerId, coderId, verdict, planPath, cwd, note }) {

@@ -66,7 +66,8 @@ const {
   plannerPrompt,
   coderPrompt,
   coderFixPrompt,
-  reviewPrompt
+  reviewPrompt,
+  codeReport
 } = require('../lib/relay');
 
 const RELAY_SCRIPT = path.join(__dirname, '..', 'scripts', 'relay.js');
@@ -618,14 +619,14 @@ test('freeModelsFromList: keeps -free model lines as Paseo ids, in order, no dup
   assert.deepEqual(freeModelsFromList(null), []);
 });
 
-test('isExcludedFreeModel / freeModelsFromList: jev, iceman, and nemotron are filtered out', () => {
+test('isExcludedFreeModel / freeModelsFromList: jev, iceman, nemotron, and tidepool are filtered out', () => {
   assert.equal(isExcludedFreeModel('opencode/opencode-go/iceman-contributor-free'), true);
   assert.equal(isExcludedFreeModel('opencode/opencode/iceman-free'), true);
   assert.equal(isExcludedFreeModel('opencode/opencode/nemotron-3.5-super-vl-free'), true);
   assert.equal(isExcludedFreeModel('opencode/opencode/NEMOTRON-3.5-lightning-free'), true);
   assert.equal(isExcludedFreeModel('opencode/opencode/jev-coder-free'), true);
   assert.equal(isExcludedFreeModel('opencode/opencode/deepseek-v4.1-flash-free'), false);
-  assert.equal(isExcludedFreeModel('opencode/opencode/tidepool-alpha-free'), false);
+  assert.equal(isExcludedFreeModel('opencode/opencode/tidepool-alpha-free'), true);
   assert.equal(isExcludedFreeModel('opencode/opencode-go/deepseek-v4.1-flash'), false);
   assert.equal(isExcludedFreeModel(null), false);
 
@@ -1104,14 +1105,28 @@ if (cmd === 'run') {
     fs.writeSync(2, 'Free usage limit reached for this opencode pool\\n');
     process.exit(1);
   }
+  const rateLimitRun = parseInt(process.env.FAKE_PASEO_RATE_LIMIT_CODER_RUN || '0', 10) || 0;
+  if (mode !== 'plan' && rateLimitRun && state.coderRuns === rateLimitRun) {
+    save();
+    fs.writeSync(2, (process.env.FAKE_PASEO_RATE_LIMIT_MESSAGE || '429 rate limit exceeded') + '\\n');
+    process.exit(1);
+  }
   const pos = positional();
   const prompt = pos[pos.length - 1] || '';
   const id = mode === 'plan' ? 'planner-1' : 'coder-1';
+  if (mode !== 'plan') save();
+  // "<run>:<status>": that coder run ends in this state, with its work not done.
+  const [statusRun, runStatus] = (process.env.FAKE_PASEO_CODER_STATUS || '').split(':');
+  if (mode !== 'plan' && state.coderRuns === Number(statusRun)) {
+    process.stdout.write(JSON.stringify({ agentId: id, status: runStatus }) + '\\n');
+    process.exit(0);
+  }
   const lastErrorRun = parseInt(process.env.FAKE_PASEO_LASTERROR_CODER_RUN || '0', 10) || 0;
   const reportLastError = mode !== 'plan' && lastErrorRun && state.coderRuns === lastErrorRun;
   if (reportLastError) save();
   if (mode !== 'plan' && !reportLastError) {
     fs.writeFileSync(path.join(cwd, 'implemented.txt'), 'implemented\\n' + prompt.slice(0, 200) + '\\n');
+    if (process.env.FAKE_PASEO_DATA_FILE) fs.writeFileSync(path.join(cwd, 'dump.csv'), 'row of data\\n'.repeat(13000));
   }
   const payload = { id, status: 'completed' };
   if (reportLastError) payload.lastError = process.env.FAKE_PASEO_LASTERROR_MESSAGE || 'Free usage limit reached (reported after completion)';
@@ -1119,7 +1134,12 @@ if (cmd === 'run') {
 } else if (cmd === 'logs') {
   const id = positional()[1];
   let items;
-  if (id === 'coder-1') {
+  if (id === 'coder-1' && process.env.FAKE_PASEO_CODER_STATUS === state.coderRuns + ':permission') {
+    items = [
+      { type: 'user_message', text: 'implement it' },
+      { type: 'assistant_message', text: 'Gemini Enterprise daily quota reached; not sending until 21:43' }
+    ];
+  } else if (id === 'coder-1') {
     items = [
       { type: 'user_message', text: 'implement it' },
       { type: 'assistant_message', text: 'Coder summary: implemented.txt created.' }
@@ -1229,7 +1249,7 @@ function startFakeBridge(t) {
   });
 }
 
-function runRelay({ args, cwd, fakeBin, callsFile, stateFile, env }) {
+function runRelay({ args, cwd, fakeBin, callsFile, stateFile, env, stdin }) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [RELAY_SCRIPT, ...args], {
       cwd,
@@ -1241,14 +1261,17 @@ function runRelay({ args, cwd, fakeBin, callsFile, stateFile, env }) {
         RELAY_NOW_ISO: '2026-12-21T00:30:00Z',
         RELAY_USAGE_STATE_FILE: path.join(cwd, 'relay-usage-state.json'),
         RELAY_FREE_STATE_FILE: path.join(cwd, 'relay-free-state.json'),
-        // Isolate the Hydrogen soft cap from the real .bridge/usage.jsonl:
+        // Isolate the Hydrogen soft cap from the real usage log:
         // default is a nonexistent file (0 sent tokens, Hydrogen available).
         BRIDGE_USAGE_LOG: path.join(cwd, 'bridge-usage.jsonl'),
         RELAY_OPENCODE_STATS_JSON: '{}',
         ...(env || {})
       },
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe']
     });
+    if (stdin !== undefined) {
+      child.stdin.end(stdin);
+    }
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -1271,7 +1294,7 @@ function runFreeState({ args, cwd, env }) {
       env: {
         ...process.env,
         RELAY_FREE_STATE_FILE: path.join(cwd, 'free-state.json'),
-        // Isolate the Hydrogen soft cap from the real .bridge/usage.jsonl.
+        // Isolate the Hydrogen soft cap from the real usage log.
         BRIDGE_USAGE_LOG: path.join(cwd, 'bridge-usage.jsonl'),
         ...(env || {})
       },
@@ -2121,11 +2144,14 @@ test('integration: relay skips Hydrogen at the 24h soft cap and falls through to
   assert.ok(!calls.some((a) => a.includes(HYDROGEN)), 'Hydrogen never passed to paseo at the cap');
 });
 
-test('integration: explicit --coder Hydrogen bypasses the 24h soft cap', async (t) => {
+test('integration: explicit --coder Hydrogen bypasses the 24h soft cap and an earlier quota mark', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const usageFile = path.join(dir, 'seed-usage.jsonl');
   seedHydrogenUsage(usageFile, 4000000);
+  fs.writeFileSync(path.join(dir, 'relay-free-state.json'), JSON.stringify({
+    exhaustedModels: { [HYDROGEN]: { exhaustedAt: '2026-12-21T00:10:00Z', until: '2026-12-21T06:00:00Z', reason: 'quota' } }
+  }));
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder', HYDROGEN],
     cwd: dir, fakeBin, callsFile, stateFile,
@@ -2138,7 +2164,7 @@ test('integration: explicit --coder Hydrogen bypasses the 24h soft cap', async (
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
     [HYDROGEN],
-    'explicitly requested Hydrogen runs first despite the cap'
+    'explicitly requested Hydrogen runs first despite the cap and the mark'
   );
 });
 
@@ -2207,11 +2233,238 @@ test('integration: free-state status and check report the Hydrogen 24h soft cap'
   assert.match(exhausted.stdout, /hydrogen soft cap reached/);
 });
 
+test('parseArgs: --code-only, --title, conflicts, and 14m default timeout', () => {
+  const o = parseArgs(['my plan', '--code-only', '--title', 'short-name']);
+  assert.equal(o.codeOnly, true);
+  assert.equal(o.title, 'short-name');
+  assert.equal(o.timeout, '14m');
+
+  const explicit = parseArgs(['my plan', '--code-only', '--timeout', '5m']);
+  assert.equal(explicit.timeout, '5m');
+
+  const explicitBefore = parseArgs(['my plan', '--timeout', '5m', '--code-only']);
+  assert.equal(explicitBefore.timeout, '5m');
+
+  const stdinTask = parseArgs(['-', '--code-only']);
+  assert.equal(stdinTask.task, '-');
+  assert.equal(stdinTask.codeOnly, true);
+
+  assert.throws(() => parseArgs(['plan', '--code-only', '--plan-only']), /--code-only.*--plan-only/);
+  assert.throws(() => parseArgs(['plan', '--code-only', '--review']), /--code-only.*--review/);
+
+  const dashed = '- change a.js\n- run it with --fast=1';
+  assert.equal(parseArgs([dashed, '--code-only']).task, dashed, 'a plan may start with a dash');
+  assert.throws(() => parseArgs(['plan', '--code-olny']), /unknown flag --code-olny/);
+
+  const noTaskPrompt = coderPrompt('', '## Goal\nDo it');
+  assert.ok(!noTaskPrompt.includes('Task:'));
+  assert.match(noTaskPrompt, /^Implement the plan below in this project\.\n\n## Plan/);
+});
+
+test('codeReport: first line variants, section order, and 45000 byte cap', () => {
+  const passed = codeReport({
+    provider: 'opencode/opencode/deepseek-v4.1-flash-free',
+    agentId: 'coder-1',
+    seconds: 12,
+    diffStat: 'a.js | 2 +-',
+    newFiles: ['b.js (new)'],
+    check: { command: 'npm test', code: 0, output: 'all good' },
+    summary: 'Updated a.js and added b.js.',
+    diff: 'diff --git a/a.js b/a.js'
+  });
+  assert.ok(passed.startsWith('RESULT: coder finished, check passed\n'));
+  const idxModel = passed.indexOf('Model: opencode/opencode/deepseek-v4.1-flash-free');
+  const idxFiles = passed.indexOf('## Changed files');
+  const idxCheck = passed.indexOf('## Check');
+  const idxSummary = passed.indexOf('## Coder summary');
+  const idxDiff = passed.indexOf('## Diff');
+  assert.ok(idxModel > 0 && idxFiles > idxModel && idxCheck > idxFiles && idxSummary > idxCheck && idxDiff > idxSummary);
+  assert.ok(passed.includes('+ b.js (new)'));
+
+  const failed = codeReport({
+    provider: 'p',
+    agentId: 'a',
+    seconds: 1,
+    diffStat: '',
+    newFiles: [],
+    check: { command: 'npm test', code: 2, output: 'boom' },
+    summary: 'Tried.',
+    diff: ''
+  });
+  assert.ok(failed.startsWith('RESULT: coder finished, check FAILED (exit 2)\n'));
+
+  const noCheck = codeReport({
+    provider: 'p',
+    agentId: 'a',
+    seconds: 1,
+    diffStat: '',
+    newFiles: [],
+    check: null,
+    summary: 'Done.',
+    diff: ''
+  });
+  assert.ok(noCheck.startsWith('RESULT: coder finished, no check command given\n'));
+
+  const huge = codeReport({
+    provider: 'p',
+    agentId: 'a',
+    seconds: 5,
+    diffStat: 'big.txt | 10000 +',
+    newFiles: [],
+    check: { command: 'npm test', code: 0, output: 'x'.repeat(5000) },
+    summary: `${'s'.repeat(7000)} the end`,
+    diff: 'ก'.repeat(60000) // three bytes each
+  });
+  const bytes = Buffer.byteLength(huge);
+  assert.ok(bytes <= 45000 && bytes > 44900, `got ${bytes} bytes`);
+  assert.ok(huge.includes('the end'), 'the end of what the coder said is its summary');
+  assert.match(huge, /ก\n\.\.\. \[diff cut here; read the other changed files directly\]$/);
+});
+
+test('integration: --code-only starts one build agent, no .bridge, excludes prior changes, includes new untracked file', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  fs.writeFileSync(path.join(dir, 'README.md'), '# modified before run\n');
+  fs.writeFileSync(path.join(dir, 'preexisting-untracked.txt'), 'before\n');
+
+  const r = await runRelay({
+    args: ['## Goal\nCreate implemented.txt', '--code-only', '--title', 'create-impl', '--cwd', dir],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { FAKE_PASEO_DATA_FILE: '1' }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+
+  const calls = readCalls(callsFile);
+  assert.equal(findRun(calls, 'plan'), undefined);
+  const buildRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(buildRuns.length, 1);
+  assert.equal(buildRuns[0][buildRuns[0].indexOf('--title') + 1], 'code: create-impl');
+  assert.equal(fs.existsSync(path.join(dir, '.bridge')), false);
+
+  assert.match(r.stdout, /^RESULT: coder finished, no check command given/);
+  assert.match(r.stdout, /\+ implemented\.txt \(new\)/);
+  assert.match(r.stdout, /^\+implemented$/m, 'a new file is shown in full');
+  assert.match(r.stdout, /\+ dump\.csv \(new, 152 KB, not shown\)/);
+  assert.ok(!r.stdout.includes('row of data'), 'a big new file is data, not code to review');
+  assert.ok(!r.stdout.includes('modified before run'), 'prior tracked edit should be excluded from diff');
+  assert.ok(!r.stdout.includes('preexisting-untracked.txt'), 'prior untracked file should be excluded');
+});
+
+test('integration: --code-only reads plan from stdin with apostrophe and " > " unchanged', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const stdinPlan = "Fix user's check where x > y and keep it safe.";
+
+  const r = await runRelay({
+    args: ['-', '--code-only', '--cwd', dir],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    stdin: stdinPlan
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+
+  const calls = readCalls(callsFile);
+  const coderRun = findRun(calls, 'build');
+  assert.ok(coderRun);
+  const promptArg = coderRun[coderRun.length - 1];
+  assert.ok(promptArg.includes(stdinPlan), `expected plan unchanged in prompt, got:\n${promptArg}`);
+});
+
+test('integration: --code-only started through npm --prefix does not pass the prefix to the check', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const r = await runRelay({
+    args: ['implement a', '--cwd', dir, '--code-only', '--test', 'node -p "\'prefix \' + process.env.npm_config_prefix"'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { npm_lifecycle_event: 'relay', npm_config_prefix: dir }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout, /^prefix undefined$/m);
+});
+
+test('integration: --code-only failing --test gives exit 1', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+
+  const r = await runRelay({
+    args: ['Create implemented.txt', '--code-only', '--cwd', dir, '--test', 'node -e "console.log(\'fail-out\'); process.exit(2)"'],
+    cwd: dir, fakeBin, callsFile, stateFile
+  });
+  assert.equal(r.code, 1, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout, /^RESULT: coder finished, check FAILED \(exit 2\)/);
+  assert.match(r.stdout, /fail-out/);
+});
+
+test('integration: status "timeout" gives exit 3 and starts no second model', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+
+  const r = await runRelay({
+    args: ['Create implemented.txt', '--code-only', '--cwd', dir],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { FAKE_PASEO_CODER_STATUS: '1:timeout' }
+  });
+  assert.equal(r.code, 3, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  const combined = r.stdout + '\n' + r.stderr;
+  assert.match(combined, /coder-1/);
+  assert.match(combined, /paseo wait coder-1 --timeout 840/);
+  assert.match(combined, /do not start another coder/);
+
+  const calls = readCalls(callsFile);
+  const buildRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.equal(buildRuns.length, 1);
+});
+
+test('integration: a coder that waits for an answer is stopped, its quota text counts, the next model runs', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const hydrogen = 'opencode/gemini-bridge/gemini-enterprise-hydrogen';
+  const r = await runRelay({
+    args: ['Create implemented.txt', '--code-only', '--coder', hydrogen, '--cwd', dir],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { RELAY_NOW_ISO: '2026-12-21T00:30:00Z', FAKE_PASEO_CODER_STATUS: '1:permission' }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stderr, /daily quota reached/);
+
+  const steps = readCalls(callsFile)
+    .filter((a) => a[0] === 'run' || a[0] === 'stop')
+    .map((a) => (a[0] === 'run' ? a[a.indexOf('--provider') + 1] : a.join(' ')));
+  assert.equal(steps.length, 3);
+  assert.deepEqual(steps.slice(0, 2), [hydrogen, 'stop coder-1'], 'stopped before the next model starts');
+  assert.notEqual(steps[2], hydrogen);
+
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'relay-free-state.json'), 'utf8'));
+  assert.equal(saved.exhaustedModels[hydrogen].until, '2026-12-22T00:00:00.000Z');
+});
+
+test('integration: rate limit on a free model marks it exhausted for 1 hour', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const freeStatePath = path.join(dir, 'relay-free-state.json');
+
+  const r = await runRelay({
+    args: ['Create implemented.txt', '--code-only', '--cwd', dir],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      RELAY_NOW_ISO: '2026-12-21T00:30:00Z',
+      FAKE_PASEO_RATE_LIMIT_CODER_RUN: '1',
+      FAKE_PASEO_RATE_LIMIT_MESSAGE: '429 rate limit exceeded'
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+
+  const calls = readCalls(callsFile);
+  const buildRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    buildRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [DEEPSEEK_FREE, EMBER_FREE]
+  );
+
+  const saved = JSON.parse(fs.readFileSync(freeStatePath, 'utf8'));
+  assert.equal(saved.exhaustedModels[DEEPSEEK_FREE].until, '2026-12-21T01:30:00.000Z');
+  assert.match(saved.exhaustedModels[DEEPSEEK_FREE].reason, /rate limit/i);
+});
+
 test('integration: --help prints usage with examples', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const r = await runRelay({ args: ['--help'], cwd: dir, fakeBin, callsFile, stateFile });
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /npm run relay/);
   assert.match(r.stdout, /--plan-only/);
+  assert.match(r.stdout, /--code-only/);
+  assert.match(r.stdout, /--title/);
   assert.match(r.stdout, /--review/);
 });
