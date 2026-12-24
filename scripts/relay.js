@@ -46,6 +46,13 @@ const {
   orderFreeFallbacks,
   buildCoderAttempts,
   isFreeUsageLimitError,
+  isEnterpriseQuotaError,
+  CODER_HYDROGEN,
+  HYDROGEN_SOFT_CAP_TOKENS,
+  hydrogenUsage24h,
+  shouldSoftGuardHydrogen,
+  nextUtcMidnight,
+  recordModelExhausted,
   freePool,
   parseOpencodeStatsUsage,
   isPoolExhaustedToday,
@@ -456,6 +463,27 @@ function envPositiveNumber(name) {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
+// Bridge usage log for the Hydrogen rolling 24h soft cap: BRIDGE_USAGE_LOG
+// (0/off/false/no/none disables it) or the repo default .bridge/usage.jsonl.
+function bridgeUsageLogPath() {
+  const override = process.env.BRIDGE_USAGE_LOG;
+  if (override !== undefined && override !== null && String(override).trim() !== '') {
+    if (/^(0|off|false|no|none)$/i.test(String(override).trim())) return null;
+    return path.resolve(String(override).trim());
+  }
+  return path.join(__dirname, '..', '.bridge', 'usage.jsonl');
+}
+
+function readBridgeUsageLog() {
+  const file = bridgeUsageLogPath();
+  if (!file) return '';
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
 // Per-pool usage from `opencode stats --days 0 --models --cost --json`, used
 // by the soft guard. RELAY_OPENCODE_STATS_JSON supplies raw output instead of
 // running the CLI; empty or {} disables the lookup. Never fails the run.
@@ -729,6 +757,21 @@ async function main(argv) {
       failures.push({ provider, skipped: true, error: new Error(skipReason) });
       continue;
     }
+    // Hydrogen soft cap: skip to Paid Go once the rolling 24h sent tokens
+    // reach the cap (an explicitly requested Hydrogen coder bypasses it).
+    if (provider === CODER_HYDROGEN && !(opts.coderExplicit && opts.coder === CODER_HYDROGEN)) {
+      const usage = hydrogenUsage24h(readBridgeUsageLog(), now);
+      const limit = envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT') || HYDROGEN_SOFT_CAP_TOKENS;
+      const guard = shouldSoftGuardHydrogen({ sentTokens: usage.sentTokens, limit });
+      if (guard.guarded) {
+        const reason =
+          `hydrogen soft cap reached: ${guard.used} sent tokens in the last 24h >= ${guard.limit} ` +
+          `(${usage.requests} requests); skipping Hydrogen to Paid Go overflow`;
+        console.error(`relay: skipping ${provider}: ${reason}`);
+        failures.push({ provider, skipped: true, error: new Error(reason) });
+        continue;
+      }
+    }
     beginCodeProgress(provider);
     try {
       coder = await runAgent({
@@ -750,6 +793,14 @@ async function main(argv) {
           now,
           usage: statsUsage && statsUsage[pool],
           provider,
+          reason: err.message
+        });
+        writeFreeState(freeStateFile, freeState);
+      }
+      if (provider === CODER_HYDROGEN && isEnterpriseQuotaError(err.message)) {
+        freeState = recordModelExhausted(freeState, provider, {
+          now,
+          until: nextUtcMidnight(now),
           reason: err.message
         });
         writeFreeState(freeStateFile, freeState);

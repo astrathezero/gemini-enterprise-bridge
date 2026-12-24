@@ -21,14 +21,18 @@ const path = require('node:path');
 const {
   activeFreeExhaustions,
   clearFreeExhaustion,
+  CODER_HYDROGEN,
+  HYDROGEN_SOFT_CAP_TOKENS,
   formatBangkokTime,
   freePool,
+  hydrogenUsage24h,
   isFreeUsageLimitError,
   isModelExhausted,
   nextUtcMidnight,
   parseUntilOption,
   recordModelExhausted,
-  recordPoolExhausted
+  recordPoolExhausted,
+  shouldSoftGuardHydrogen
 } = require('../lib/relay');
 
 const HELP = `Usage: npm run free-state -- <command> [options]
@@ -56,6 +60,11 @@ Commands:
 Env:
   RELAY_FREE_STATE_FILE  State file path (default:
                          ~/.cache/relay/opencode-free-state.json)
+  BRIDGE_USAGE_LOG       Bridge usage log for the Hydrogen rolling 24h soft
+                         cap (default: <repo>/.bridge/usage.jsonl;
+                         0/off/false/no/none disables it)
+  RELAY_HYDROGEN_TOKEN_LIMIT  Hydrogen rolling 24h sent-token soft cap
+                         (default: ${HYDROGEN_SOFT_CAP_TOKENS})
 `;
 
 const VALUE_FLAGS = new Set(['--provider', '--pool', '--scope', '--until', '--reason']);
@@ -65,6 +74,51 @@ function stateFilePath() {
   const override = process.env.RELAY_FREE_STATE_FILE;
   if (override && override.trim()) return override;
   return path.join(os.homedir(), '.cache', 'relay', 'opencode-free-state.json');
+}
+
+// Same bridge usage log resolution as relay: BRIDGE_USAGE_LOG
+// (0/off/false/no/none disables) or the repo default .bridge/usage.jsonl.
+function bridgeUsageLogPath() {
+  const override = process.env.BRIDGE_USAGE_LOG;
+  if (override !== undefined && override !== null && String(override).trim() !== '') {
+    if (/^(0|off|false|no|none)$/i.test(String(override).trim())) return null;
+    return path.resolve(String(override).trim());
+  }
+  return path.join(__dirname, '..', '.bridge', 'usage.jsonl');
+}
+
+function envPositiveNumber(name) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function hydrogenStatus(now = new Date()) {
+  const file = bridgeUsageLogPath();
+  let raw = '';
+  if (file) {
+    try {
+      raw = fs.readFileSync(file, 'utf8');
+    } catch {
+      raw = '';
+    }
+  }
+  const usage = hydrogenUsage24h(raw, now);
+  const limit = envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT') || HYDROGEN_SOFT_CAP_TOKENS;
+  const guard = shouldSoftGuardHydrogen({ sentTokens: usage.sentTokens, limit });
+  return {
+    provider: CODER_HYDROGEN,
+    sentTokens: usage.sentTokens,
+    requests: usage.requests,
+    limit: guard.limit,
+    guarded: guard.guarded
+  };
+}
+
+function hydrogenLine(hydrogen) {
+  const state = hydrogen.guarded ? 'EXHAUSTED (soft cap reached)' : 'AVAILABLE';
+  return `hydrogen: ${hydrogen.sentTokens} / ${hydrogen.limit} sent tokens (24h, ${hydrogen.requests} requests) ${state}`;
 }
 
 function emptyFreeState() {
@@ -147,12 +201,14 @@ function modelLine(entry) {
 function runStatus(opts) {
   const file = stateFilePath();
   const active = activeFreeExhaustions(loadFreeState(file));
+  const hydrogen = hydrogenStatus(new Date(active.now));
   if (opts.json) {
-    console.log(JSON.stringify(active, null, 2));
+    console.log(JSON.stringify({ ...active, hydrogen }, null, 2));
     return 0;
   }
   console.log(`free state: ${file}`);
   console.log(`now: ${active.bangkokNow} Bangkok (${active.now} UTC)`);
+  console.log(hydrogenLine(hydrogen));
   if (active.pools.length === 0 && active.models.length === 0) {
     console.log('OK: no active free model/pool limits');
     return 0;
@@ -219,6 +275,16 @@ function runCheck(opts) {
   const state = loadFreeState(stateFilePath());
   const now = new Date();
   if (!isModelExhausted(state, provider, now)) {
+    if (provider === CODER_HYDROGEN) {
+      const hydrogen = hydrogenStatus(now);
+      if (hydrogen.guarded) {
+        console.log(
+          `EXHAUSTED ${provider}: hydrogen soft cap reached ` +
+          `(${hydrogen.sentTokens} / ${hydrogen.limit} sent tokens in last 24h, ${hydrogen.requests} requests)`
+        );
+        return 1;
+      }
+    }
     console.log(`AVAILABLE ${provider}`);
     return 0;
   }

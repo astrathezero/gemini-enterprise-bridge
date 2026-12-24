@@ -10,6 +10,11 @@ const { spawn, execFileSync } = require('node:child_process');
 
 const {
   DEFAULT_CODER_FREE_FALLBACKS,
+  CODER_HYDROGEN,
+  HYDROGEN_SOFT_CAP_TOKENS,
+  hydrogenUsage24h,
+  shouldSoftGuardHydrogen,
+  isEnterpriseQuotaError,
   MONTHLY_RESERVE_PCT,
   WEEKLY_LOW_REMAINING_PCT,
   ZONE_GREEN_FACTOR,
@@ -71,6 +76,13 @@ const PEAK_NOW = new Date('2026-12-21T02:00:00Z');
 const QUOTA_RESET_20D_AFTER_DEFAULT_NOW = '2027-01-10T00:30:00Z';
 const DEEPSEEK_FREE = 'opencode/opencode/deepseek-v4.1-flash-free';
 const EMBER_FREE = 'opencode/opencode/muse-ember-1.1-free';
+const FLINT_FREE = 'opencode/opencode/flint-v1.1-free';
+const HY4_FREE = 'opencode/opencode/hy4-flash-free';
+const MIMO_FREE = 'opencode/opencode/mimo-v2.6-flash-free';
+const HYDROGEN = 'opencode/gemini-bridge/gemini-enterprise-hydrogen';
+const FREE_FALLBACKS = [EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE];
+// Full fallback chain for a zone/time: clean free models -> Hydrogen -> paid.
+const chainFallbacks = (paid) => [...FREE_FALLBACKS, HYDROGEN, ...paid];
 const DEEPSEEK_GO = 'opencode/opencode-go/deepseek-v4.1-flash';
 const EMBER_GO = 'opencode/opencode-go/muse-ember-1.1';
 const GENERIC_GO_FREE = 'opencode/opencode-go/model-c-free';
@@ -120,14 +132,16 @@ test('isDeepSeekPeakTime: Bangkok peak windows and boundaries from UTC instants'
   }
 });
 
-test('coderChainForTime: Daily Free First then off-peak DeepSeek -> Ember, peak Ember -> DeepSeek', () => {
+test('coderChainForTime: clean free models -> Hydrogen -> off-peak DeepSeek -> Ember, peak Ember -> DeepSeek', () => {
+  assert.equal(CODER_HYDROGEN, HYDROGEN);
+  assert.equal(HYDROGEN_SOFT_CAP_TOKENS, 4000000);
   assert.deepEqual(coderChainForTime(OFF_PEAK_NOW), {
     coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
+    fallbacks: chainFallbacks([DEEPSEEK_GO, EMBER_GO])
   });
   assert.deepEqual(coderChainForTime(PEAK_NOW), {
     coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
+    fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
   });
 });
 
@@ -174,14 +188,14 @@ test('isLowMonthlyQuota: strictly below 3 percent per day of usable quota and 2 
     coderChainFor({ now, quota: quota(28) }),
     {
       coder: DEEPSEEK_FREE,
-      fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
+      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
     }
   );
   assert.deepEqual(
     coderChainFor({ now, quota: quota(2) }),
     {
       coder: DEEPSEEK_FREE,
-      fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
+      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
     }
   );
   assert.deepEqual(coderChainFor({ now, quota: quota(72) }), coderChainForTime(now));
@@ -333,20 +347,20 @@ test('quotaZone: red/yellow/green boundaries with 2 percent reserve floor, legac
   }), 'green');
 });
 
-test('coderChainForZone: Daily Free First before Paid Go in every zone', () => {
+test('coderChainForZone: clean free models -> Hydrogen -> Paid Go in every zone', () => {
   for (const now of [OFF_PEAK_NOW, PEAK_NOW]) {
     assert.deepEqual(coderChainForZone({ now, zone: 'red' }), {
       coder: DEEPSEEK_FREE,
-      fallbacks: [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
+      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
     });
   }
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'yellow' }), {
     coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_FREE, DEEPSEEK_GO]
+    fallbacks: chainFallbacks([DEEPSEEK_GO])
   });
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'yellow' }), {
     coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_FREE, EMBER_GO]
+    fallbacks: chainFallbacks([EMBER_GO])
   });
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green' }), coderChainForTime(OFF_PEAK_NOW));
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green' }), coderChainForTime(PEAK_NOW));
@@ -358,18 +372,18 @@ test('parseArgs: time-dependent defaults for injected off-peak and on-peak insta
   assert.equal(off.coder, DEEPSEEK_FREE);
   assert.equal(off.coderExplicit, false);
   assert.equal(off.coderFallback, EMBER_FREE);
-  assert.deepEqual(off.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
+  assert.deepEqual(off.coderFallbacks, chainFallbacks([DEEPSEEK_GO, EMBER_GO]));
 
   const peak = parseArgs(['do the thing'], PEAK_NOW);
   assert.equal(peak.coder, DEEPSEEK_FREE);
   assert.equal(peak.coderExplicit, false);
   assert.equal(peak.coderFallback, EMBER_FREE);
-  assert.deepEqual(peak.coderFallbacks, [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]);
+  assert.deepEqual(peak.coderFallbacks, chainFallbacks([EMBER_GO, DEEPSEEK_GO]));
 
   const explicitCoder = parseArgs(['do the thing', '--coder', 'opencode/example/model'], PEAK_NOW);
   assert.equal(explicitCoder.coder, 'opencode/example/model');
   assert.equal(explicitCoder.coderExplicit, true);
-  assert.deepEqual(explicitCoder.coderFallbacks, [EMBER_FREE, EMBER_GO, DEEPSEEK_GO]);
+  assert.deepEqual(explicitCoder.coderFallbacks, chainFallbacks([EMBER_GO, DEEPSEEK_GO]));
 
   const explicitChain = parseArgs(['do the thing', '--coder-fallbacks', 'opencode/example/a'], PEAK_NOW);
   assert.deepEqual(explicitChain.coderFallbacks, ['opencode/example/a']);
@@ -385,7 +399,7 @@ test('parseArgs defaults', () => {
   assert.equal(o.coder, DEEPSEEK_FREE);
   assert.equal(o.coderExplicit, false);
   assert.equal(o.coderFallback, EMBER_FREE);
-  assert.deepEqual(o.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
+  assert.deepEqual(o.coderFallbacks, chainFallbacks([DEEPSEEK_GO, EMBER_GO]));
   assert.equal(o.coderFreeFallbacks, 'auto');
   assert.equal(o.bridge, 'http://localhost:8765');
   assert.equal(o.timeout, '15m');
@@ -411,7 +425,7 @@ test('parseArgs joins bare words and accepts flags with = and with values', () =
 
 test('parseArgs: --coder-fallback defaults, custom value, and off/none disabling', () => {
   assert.equal(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallback, EMBER_FREE);
-  assert.deepEqual(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
+  assert.deepEqual(parseArgs(['do the thing'], OFF_PEAK_NOW).coderFallbacks, chainFallbacks([DEEPSEEK_GO, EMBER_GO]));
   assert.equal(
     parseArgs(['do the thing', '--coder-fallback', GENERIC_GO_FREE], OFF_PEAK_NOW).coderFallback,
     GENERIC_GO_FREE
@@ -490,7 +504,7 @@ test('parseArgs: --coder-free-fallbacks defaults to auto, off/none disables, com
   );
   // only the free list is touched; the configured chain keeps its defaults
   const off = parseArgs(['do the thing', '--coder-free-fallbacks', 'off'], OFF_PEAK_NOW);
-  assert.deepEqual(off.coderFallbacks, [EMBER_FREE, DEEPSEEK_GO, EMBER_GO]);
+  assert.deepEqual(off.coderFallbacks, chainFallbacks([DEEPSEEK_GO, EMBER_GO]));
   // and --coder-fallback(s) off leaves the free list on auto
   assert.equal(parseArgs(['do the thing', '--coder-fallbacks', 'off'], OFF_PEAK_NOW).coderFreeFallbacks, 'auto');
 });
@@ -967,6 +981,63 @@ test('shouldSoftGuardPool: guards at 80 percent of calibrated or overridden limi
   assert.deepEqual(shouldSoftGuardPool(), { guarded: false });
 });
 
+test('hydrogenUsage24h: sums sent_tokens for hydrogen entries in the last 24h only', () => {
+  const now = new Date('2026-12-21T12:00:00Z');
+  const at = (iso) => iso;
+  const line = (obj) => JSON.stringify(obj);
+  const text = [
+    '',
+    '   ',
+    '{corrupt json',
+    line({ at: at('2026-12-20T12:00:00Z'), model: 'gemini-enterprise-hydrogen', served_model: 'Gemini 4 Hydrogen', usage: { sent_tokens: 100 } }),
+    line({ at: at('2026-12-21T11:59:00Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 250 } }),
+    line({ at: at('2026-12-21T00:00:00Z'), served_model: 'Gemini 4 Hydrogen', usage: { sent_tokens: 50 } }),
+    line({ at: at('2026-12-21T01:00:00Z'), model: 'gemini-enterprise-neon', served_model: 'Gemini 4 Neon', usage: { sent_tokens: 9999 } }),
+    line({ at: at('2026-12-20T11:59:59Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 777 } }),
+    line({ at: at('2026-12-21T12:00:01Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 888 } }),
+    line({ at: at('2026-12-21T06:00:00Z'), type: 'quota_exceeded', model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 555 } }),
+    line({ at: at('2026-12-21T06:00:00Z'), model: 'gemini-enterprise-hydrogen' }),
+    line({ at: 'not-a-date', model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 444 } }),
+    line(null),
+    line({ at: at('2026-12-21T06:00:00Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 'bad' } })
+  ].join('\n');
+  // boundary entry (exactly 24h ago) + two more with tokens count; the
+  // no-usage and bad-sent_tokens hydrogen entries still count as requests.
+  assert.deepEqual(hydrogenUsage24h(text, now), { sentTokens: 400, requests: 5 });
+  assert.deepEqual(hydrogenUsage24h('', now), { sentTokens: 0, requests: 0 });
+  assert.deepEqual(hydrogenUsage24h(null, now), { sentTokens: 0, requests: 0 });
+});
+
+test('shouldSoftGuardHydrogen: guarded at or over the cap, custom limit honored', () => {
+  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 3999999 }), {
+    guarded: false, used: 3999999, limit: 4000000
+  });
+  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 4000000 }), {
+    guarded: true, used: 4000000, limit: 4000000
+  });
+  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 4000001 }), {
+    guarded: true, used: 4000001, limit: 4000000
+  });
+  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 10, limit: 10 }), {
+    guarded: true, used: 10, limit: 10
+  });
+  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 9, limit: 10 }), {
+    guarded: false, used: 9, limit: 10
+  });
+  assert.deepEqual(shouldSoftGuardHydrogen({}), { guarded: false, used: 0, limit: 4000000 });
+  assert.deepEqual(shouldSoftGuardHydrogen(), { guarded: false, used: 0, limit: 4000000 });
+});
+
+test('isEnterpriseQuotaError matches quota_exceeded, daily quota, and usage limit text', () => {
+  assert.equal(isEnterpriseQuotaError('HTTP 429 quota_exceeded'), true);
+  assert.equal(isEnterpriseQuotaError('Daily quota exceeded for this model'), true);
+  assert.equal(isEnterpriseQuotaError('error: usage limit reached'), true);
+  assert.equal(isEnterpriseQuotaError('Free usage limit reached'), true);
+  assert.equal(isEnterpriseQuotaError('rate limited, slow down'), false);
+  assert.equal(isEnterpriseQuotaError(''), false);
+  assert.equal(isEnterpriseQuotaError(null), false);
+});
+
 test('prompt builders contain the required pieces', () => {
   const pp = plannerPrompt('add a flag (en español, por favor)');
   assert.match(pp, /```plan/);
@@ -1170,6 +1241,9 @@ function runRelay({ args, cwd, fakeBin, callsFile, stateFile, env }) {
         RELAY_NOW_ISO: '2026-12-21T00:30:00Z',
         RELAY_USAGE_STATE_FILE: path.join(cwd, 'relay-usage-state.json'),
         RELAY_FREE_STATE_FILE: path.join(cwd, 'relay-free-state.json'),
+        // Isolate the Hydrogen soft cap from the real .bridge/usage.jsonl:
+        // default is a nonexistent file (0 sent tokens, Hydrogen available).
+        BRIDGE_USAGE_LOG: path.join(cwd, 'bridge-usage.jsonl'),
         RELAY_OPENCODE_STATS_JSON: '{}',
         ...(env || {})
       },
@@ -1197,6 +1271,8 @@ function runFreeState({ args, cwd, env }) {
       env: {
         ...process.env,
         RELAY_FREE_STATE_FILE: path.join(cwd, 'free-state.json'),
+        // Isolate the Hydrogen soft cap from the real .bridge/usage.jsonl.
+        BRIDGE_USAGE_LOG: path.join(cwd, 'bridge-usage.jsonl'),
         ...(env || {})
       },
       stdio: ['ignore', 'pipe', 'pipe']
@@ -1270,56 +1346,57 @@ test('integration: primary DeepSeek Free failure retries once with Ember Free fa
   assert.match(r.stdout, /coder-1/);
 });
 
-test('integration: first two coder runs fail and paid DeepSeek completes third in off-peak chain order', async (t) => {
+test('integration: clean free models and Hydrogen fail and paid DeepSeek completes in off-peak chain order', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '2' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '6' }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 3, 'DeepSeek Free plus Ember Free plus paid DeepSeek');
+  assert.equal(coderRuns.length, 7, 'clean free models plus Hydrogen plus paid DeepSeek');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, DEEPSEEK_GO]
   );
   assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for Ember Free');
-  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid DeepSeek');
+  assert.equal(coderRuns[6][coderRuns[6].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid DeepSeek');
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'paid DeepSeek coder created implemented.txt');
   assert.ok(!calls.some((a) => a.includes(EMBER_GO)), 'paid Ember not reached after paid DeepSeek succeeded');
   assert.match(r.stdout, /coder-1/);
 });
 
-test('integration: all four configured coder attempts fail, exit nonzero, output names every attempted model', async (t) => {
+test('integration: all configured coder attempts fail, exit nonzero, output names every attempted model', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '8' }
   });
   assert.notEqual(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout + r.stderr, /deepseek-v4\.1-flash-free/);
   assert.match(r.stdout + r.stderr, /muse-ember-1\.1-free/);
+  assert.match(r.stdout + r.stderr, /gemini-enterprise-hydrogen/);
   assert.match(r.stdout + r.stderr, /opencode-go\/deepseek-v4\.1-flash/);
   assert.match(r.stdout + r.stderr, /opencode-go\/muse-ember-1\.1/);
   assert.match(r.stdout + r.stderr, /coding failed/);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 4, 'all four configured chain entries attempted');
+  assert.equal(coderRuns.length, 8, 'all eight configured chain entries attempted');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, DEEPSEEK_GO, EMBER_GO]
   );
   assert.equal(fs.existsSync(path.join(dir, 'implemented.txt')), false, 'no coder run succeeded');
 });
 
-test('integration: on-peak two free failures then paid Ember completes third', async (t) => {
+test('integration: on-peak clean free models and Hydrogen fail then paid Ember completes', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -1327,25 +1404,25 @@ test('integration: on-peak two free failures then paid Ember completes third', a
     cwd: dir, fakeBin, callsFile, stateFile,
     env: {
       RELAY_NOW_ISO: '2026-12-21T02:00:00Z',
-      FAKE_PASEO_FAIL_CODER_RUNS: '2'
+      FAKE_PASEO_FAIL_CODER_RUNS: '6'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 3, 'DeepSeek Free plus Ember Free plus paid Ember');
+  assert.equal(coderRuns.length, 7, 'clean free models plus Hydrogen plus paid Ember');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, EMBER_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, EMBER_GO]
   );
   assert.equal(coderRuns[1][coderRuns[1].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for Ember Free');
-  assert.equal(coderRuns[2][coderRuns[2].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid Ember');
+  assert.equal(coderRuns[6][coderRuns[6].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for paid Ember');
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'paid Ember coder created implemented.txt');
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_GO)), 'paid DeepSeek not reached after paid Ember succeeded');
 });
 
-test('integration: low monthly quota runs the red chain before Paid Go in all four entries', async (t) => {
+test('integration: low monthly quota runs the red chain before Paid Go in all entries', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -1354,7 +1431,7 @@ test('integration: low monthly quota runs the red chain before Paid Go in all fo
     env: {
       FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(28)),
       RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
-      FAKE_PASEO_FAIL_CODER_RUNS: '3'
+      FAKE_PASEO_FAIL_CODER_RUNS: '7'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
@@ -1364,12 +1441,12 @@ test('integration: low monthly quota runs the red chain before Paid Go in all fo
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 4, 'DeepSeek Free plus Ember Free plus Ember Go plus DeepSeek Go');
+  assert.equal(coderRuns.length, 8, 'clean free models plus Hydrogen plus Ember Go plus DeepSeek Go');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, EMBER_GO, DEEPSEEK_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, EMBER_GO, DEEPSEEK_GO]
   );
-  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'DeepSeek Go fourth created implemented.txt');
+  assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'DeepSeek Go last created implemented.txt');
 });
 
 test('integration: monthly quota at or below the 2 percent reserve floor is always red', async (t) => {
@@ -1415,7 +1492,7 @@ test('integration: high monthly quota keeps the green time-based chain with Deep
   assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
 });
 
-test('integration: burn-driven yellow runs Daily Free First then the off-peak paid overflow', async (t) => {
+test('integration: burn-driven yellow runs clean free models and Hydrogen then the off-peak paid overflow', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const statePath = path.join(dir, 'relay-usage-state.json');
@@ -1429,7 +1506,7 @@ test('integration: burn-driven yellow runs Daily Free First then the off-peak pa
     env: {
       FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(60)),
       RELAY_USAGE_STATE_FILE: statePath,
-      FAKE_PASEO_FAIL_CODER_RUNS: '2'
+      FAKE_PASEO_FAIL_CODER_RUNS: '6'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
@@ -1438,10 +1515,10 @@ test('integration: burn-driven yellow runs Daily Free First then the off-peak pa
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 3, 'Daily Free First plus the single off-peak paid model');
+  assert.equal(coderRuns.length, 7, 'clean free models plus Hydrogen plus the single off-peak paid model');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, DEEPSEEK_GO]
   );
   assert.ok(!calls.some((a) => a.includes(EMBER_GO)), 'no paid Ember in the off-peak yellow overflow');
 });
@@ -1573,12 +1650,12 @@ test('integration: explicit --coder failure falls back to Ember Free next after 
 test('integration: after the configured chain fails, auto-discovered free models are tried in order', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
-  const opencodeBin = makeFakeOpencode(dir, ['opencode/mimo-v2.6-flash-free', 'opencode-go/iceman-contributor-free']);
+  const opencodeBin = makeFakeOpencode(dir, ['opencode/new-tail-free', 'opencode-go/iceman-contributor-free']);
 
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4', OPENCODE_BIN: opencodeBin }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '8', OPENCODE_BIN: opencodeBin }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout, /configured coders failed; trying 1 free opencode model/);
@@ -1587,15 +1664,15 @@ test('integration: after the configured chain fails, auto-discovered free models
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/mimo-v2.6-flash-free']
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/new-tail-free']
   );
   const providers = coderRuns.map((a) => a[a.indexOf('--provider') + 1]);
   assert.ok(
-    providers.indexOf('opencode/opencode/mimo-v2.6-flash-free') > providers.indexOf(EMBER_GO),
+    providers.indexOf('opencode/opencode/new-tail-free') > providers.indexOf(EMBER_GO),
     'free model run comes after the configured chain'
   );
   assert.ok(!providers.includes('opencode/opencode-go/iceman-contributor-free'), 'excluded free model never called');
-  assert.equal(coderRuns[4][coderRuns[4].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for the free model');
+  assert.equal(coderRuns[8][coderRuns[8].length - 1], coderRuns[0][coderRuns[0].length - 1], 'same prompt reused for the free model');
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'free coder created implemented.txt');
 });
 
@@ -1610,7 +1687,7 @@ test('integration: free usage limit skips the rest of that pool but still tries 
       'opencode/opencode/model-a-free,opencode/opencode/model-b-free,opencode/opencode-go/model-c-free'
     ],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4', FAKE_PASEO_FREE_LIMIT_CODER_RUN: '5' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '8', FAKE_PASEO_FREE_LIMIT_CODER_RUN: '9' }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
 
@@ -1618,7 +1695,7 @@ test('integration: free usage limit skips the rest of that pool but still tries 
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/model-a-free', 'opencode/opencode-go/model-c-free']
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, DEEPSEEK_GO, EMBER_GO, 'opencode/opencode/model-a-free', 'opencode/opencode-go/model-c-free']
   );
   assert.ok(!calls.some((a) => a.includes('opencode/opencode/model-b-free')), 'same-pool free model skipped, never passed to paseo');
   assert.match(r.stdout + r.stderr, /relay: skipping opencode\/opencode\/model-b-free: opencode free usage limit reached/);
@@ -1631,7 +1708,7 @@ test('integration: --coder-free-fallbacks off runs no free model after the confi
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
     cwd: dir, fakeBin, callsFile, stateFile,
-    env: { FAKE_PASEO_FAIL_CODER_RUNS: '4' }
+    env: { FAKE_PASEO_FAIL_CODER_RUNS: '8' }
   });
   assert.notEqual(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout + r.stderr, /coding failed/);
@@ -1640,9 +1717,9 @@ test('integration: --coder-free-fallbacks off runs no free model after the confi
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, EMBER_FREE, DEEPSEEK_GO, EMBER_GO]
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, DEEPSEEK_GO, EMBER_GO]
   );
-  assert.ok(!calls.some((a) => a.includes('mimo-v2.6-flash-free')), 'no free model attempted');
+  assert.equal(coderRuns.length, 8, 'no free tail model attempted after the configured chain');
 });
 
 test('integration: a completed run with lastError counts as failure and moves to the next model', async (t) => {
@@ -1666,7 +1743,8 @@ test('integration: a completed run with lastError counts as failure and moves to
   assert.equal(coderRuns.length, 2, 'completed-with-lastError run plus the next non-exhausted model');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, DEEPSEEK_GO]
+    [DEEPSEEK_FREE, HYDROGEN],
+    'opencode free pool exhausted, so Hydrogen is next before Paid Go'
   );
 });
 
@@ -1741,8 +1819,8 @@ test('integration: persisted exhausted opencode pool skips free models same UTC 
   assert.match(sameDay.stdout + sameDay.stderr, /opencode free pool exhausted until 00:00 UTC/);
   let calls = readCalls(callsFile);
   let coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 1, 'only paid DeepSeek runs on the exhausted opencode day');
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with paid DeepSeek after the opencode free pool is skipped');
+  assert.equal(coderRuns.length, 1, 'only Hydrogen runs on the exhausted opencode day');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], HYDROGEN, 'starts with Hydrogen after the opencode free pool is skipped');
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free never called on the exhausted day');
   assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free never called on the exhausted day');
 
@@ -1786,8 +1864,8 @@ test('integration: soft guard from opencode stats plus calibrated state skips fr
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
-  assert.equal(coderRuns.length, 1, 'only paid DeepSeek runs when the opencode pool is soft-guarded');
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with paid DeepSeek after the opencode free pool is skipped');
+  assert.equal(coderRuns.length, 1, 'only Hydrogen runs when the opencode pool is soft-guarded');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], HYDROGEN, 'starts with Hydrogen after the opencode free pool is skipped');
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free skipped by the soft guard');
   assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free skipped by the soft guard');
 });
@@ -1813,7 +1891,7 @@ test('integration: soft guard via RELAY_FREE_STEP_LIMIT override skips free pool
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.equal(coderRuns.length, 1);
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO, 'starts with paid DeepSeek after the opencode free pool is skipped');
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], HYDROGEN, 'starts with Hydrogen after the opencode free pool is skipped');
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_FREE)), 'DeepSeek Free skipped by the step limit override');
   assert.ok(!calls.some((a) => a.includes(EMBER_FREE)), 'Ember Free skipped by the step limit override');
 });
@@ -1843,8 +1921,8 @@ test('integration: Free usage limit reached writes exhaustedPools and calibratio
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_FREE, DEEPSEEK_GO],
-    'Ember Free skipped after the opencode pool hits its limit, paid DeepSeek next'
+    [DEEPSEEK_FREE, HYDROGEN],
+    'clean free models skipped after the opencode pool hits its limit, Hydrogen next'
   );
   assert.ok(fs.existsSync(freeStatePath), 'free state file written on the limit error');
   const saved = JSON.parse(fs.readFileSync(freeStatePath, 'utf8'));
@@ -1987,6 +2065,146 @@ test('integration: relay skips a free model marked in exhaustedModels until a fu
     'DeepSeek Free skipped, Ember Free runs first'
   );
   assert.ok(fs.existsSync(path.join(dir, 'implemented.txt')), 'Ember Free coder created implemented.txt');
+});
+
+function seedHydrogenUsage(file, sentTokens, atIso = '2026-12-21T00:00:00Z') {
+  fs.writeFileSync(file, `${JSON.stringify({
+    at: atIso,
+    model: 'gemini-enterprise-hydrogen',
+    served_model: 'Gemini 4 Hydrogen',
+    usage: { sent_tokens: sentTokens }
+  })}\n`);
+}
+
+test('integration: relay uses Hydrogen after the clean free models when under the 24h soft cap', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const usageFile = path.join(dir, 'seed-usage.jsonl');
+  seedHydrogenUsage(usageFile, 1000);
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { BRIDGE_USAGE_LOG: usageFile, FAKE_PASEO_FAIL_CODER_RUNS: '5' }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN],
+    'Hydrogen runs sixth, before any Paid Go overflow'
+  );
+  assert.ok(!calls.some((a) => a.includes(DEEPSEEK_GO)), 'Paid Go not reached after Hydrogen succeeded');
+});
+
+test('integration: relay skips Hydrogen at the 24h soft cap and falls through to Paid Go', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const usageFile = path.join(dir, 'seed-usage.jsonl');
+  seedHydrogenUsage(usageFile, 4000000);
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { BRIDGE_USAGE_LOG: usageFile, FAKE_PASEO_FAIL_CODER_RUNS: '5' }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout + r.stderr, /hydrogen soft cap reached: 4000000 sent tokens in the last 24h >= 4000000/);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, DEEPSEEK_GO],
+    'Hydrogen skipped at the cap, Paid Go DeepSeek next'
+  );
+  assert.ok(!calls.some((a) => a.includes(HYDROGEN)), 'Hydrogen never passed to paseo at the cap');
+});
+
+test('integration: explicit --coder Hydrogen bypasses the 24h soft cap', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const usageFile = path.join(dir, 'seed-usage.jsonl');
+  seedHydrogenUsage(usageFile, 4000000);
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder', HYDROGEN],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { BRIDGE_USAGE_LOG: usageFile }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [HYDROGEN],
+    'explicitly requested Hydrogen runs first despite the cap'
+  );
+});
+
+test('integration: Hydrogen quota error marks it exhausted until the next UTC midnight', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const freeStatePath = path.join(dir, 'relay-free-state.json');
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      FAKE_PASEO_FAIL_CODER_RUNS: '5',
+      FAKE_PASEO_LASTERROR_CODER_RUN: '6',
+      FAKE_PASEO_LASTERROR_MESSAGE: 'quota_exceeded: daily quota reached'
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [DEEPSEEK_FREE, EMBER_FREE, FLINT_FREE, HY4_FREE, MIMO_FREE, HYDROGEN, DEEPSEEK_GO]
+  );
+  const saved = JSON.parse(fs.readFileSync(freeStatePath, 'utf8'));
+  assert.equal(saved.exhaustedModels[HYDROGEN].until, '2026-12-22T00:00:00.000Z');
+  assert.match(saved.exhaustedModels[HYDROGEN].reason, /quota_exceeded/);
+});
+
+test('integration: free-state status and check report the Hydrogen 24h soft cap', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'free-state-hydrogen-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const usageFile = path.join(dir, 'bridge-usage.jsonl');
+  const nowIso = new Date().toISOString();
+  seedHydrogenUsage(usageFile, 1000, nowIso);
+  const env = { BRIDGE_USAGE_LOG: usageFile };
+
+  const under = await runFreeState({ args: ['status'], cwd: dir, env });
+  assert.equal(under.code, 0, under.stderr);
+  assert.match(under.stdout, /hydrogen: 1000 \/ 4000000 sent tokens \(24h, 1 requests\) AVAILABLE/);
+
+  const underJson = await runFreeState({ args: ['status', '--json'], cwd: dir, env });
+  assert.equal(underJson.code, 0, underJson.stderr);
+  assert.deepEqual(JSON.parse(underJson.stdout).hydrogen, {
+    provider: HYDROGEN, sentTokens: 1000, requests: 1, limit: 4000000, guarded: false
+  });
+
+  const available = await runFreeState({ args: ['check', '--provider', HYDROGEN], cwd: dir, env });
+  assert.equal(available.code, 0, available.stderr);
+  assert.ok(available.stdout.includes(`AVAILABLE ${HYDROGEN}`), available.stdout);
+
+  seedHydrogenUsage(usageFile, 4100000, nowIso);
+  const over = await runFreeState({ args: ['status'], cwd: dir, env });
+  assert.equal(over.code, 0, over.stderr);
+  assert.match(over.stdout, /hydrogen: 4100000 \/ 4000000 sent tokens \(24h, 1 requests\) EXHAUSTED \(soft cap reached\)/);
+
+  const overJson = await runFreeState({ args: ['status', '--json'], cwd: dir, env });
+  assert.equal(overJson.code, 0, overJson.stderr);
+  assert.deepEqual(JSON.parse(overJson.stdout).hydrogen, {
+    provider: HYDROGEN, sentTokens: 4100000, requests: 1, limit: 4000000, guarded: true
+  });
+
+  const exhausted = await runFreeState({ args: ['check', '--provider', HYDROGEN], cwd: dir, env });
+  assert.equal(exhausted.code, 1);
+  assert.match(exhausted.stdout, /EXHAUSTED /);
+  assert.match(exhausted.stdout, /hydrogen soft cap reached/);
 });
 
 test('integration: --help prints usage with examples', async (t) => {
