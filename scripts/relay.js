@@ -45,6 +45,8 @@ const {
   computeBurnRate,
   quotaZone,
   coderChainForZone,
+  isServerPlan,
+  CODER_EMBER,
   freeModelsFromList,
   orderFreeFallbacks,
   buildCoderAttempts,
@@ -209,6 +211,17 @@ async function checkBridge(bridgeUrl) {
     );
   }
   return status;
+}
+
+// Which Gemini Enterprise accounts the bridge has paused:
+// { blockedUntil, accounts }, blockedUntil null while one still has quota.
+async function enterpriseQuota(bridgeUrl) {
+  try {
+    const { quota } = await fetchJson(bridgeStatusUrl(bridgeUrl));
+    return (quota && quota['Gemini Enterprise']) || null;
+  } catch {
+    return null;
+  }
 }
 
 // --- paseo agent helpers ---------------------------------------------------
@@ -697,6 +710,11 @@ async function main(argv) {
     opts.coder = chain.coder;
     opts.coderFallback = chain.fallbacks.length ? chain.fallbacks[0] : null;
     opts.coderFallbacks = [...chain.fallbacks];
+    if (isServerPlan(plan)) {
+      opts.coder = CODER_EMBER;
+      opts.coderFallbacks = chain.fallbacks.filter((p) => p !== CODER_HYDROGEN);
+      note(`[2/4] the plan works on a server; coding with ${shortModel(CODER_EMBER)}`);
+    }
   }
   activeAgentId = null;
 
@@ -732,6 +750,7 @@ async function main(argv) {
   let coderSeconds = 0;
   const failures = [];
   const exhaustedPools = new Set();
+  let pausedAccounts = 0;
   const totalBudgetMs = opts.codeOnly ? (parseDurationMs(opts.timeout) || 14 * 60 * 1000) : null;
   const deadlineMs = totalBudgetMs ? Date.now() + totalBudgetMs : null;
 
@@ -855,9 +874,19 @@ async function main(argv) {
         writeFreeState(freeStateFile, freeState);
       }
       if (provider === CODER_HYDROGEN && isEnterpriseQuotaError(err.message)) {
+        const quota = await enterpriseQuota(opts.bridge);
+        const paused = quota ? Object.keys(quota.accounts || {}).length : 0;
+        // One account ran out and another has quota left: a new agent goes
+        // there. Every round needs one more paused account, so this ends.
+        if (quota && !quota.blockedUntil && paused > pausedAccounts) {
+          pausedAccounts = paused;
+          index--;
+          note(`[2/4] retrying coding with ${shortModel(provider)} on the next account…`);
+          continue;
+        }
         freeState = recordModelExhausted(freeState, provider, {
           now,
-          until: nextUtcMidnight(now),
+          until: (quota && quota.blockedUntil) || nextUtcMidnight(now),
           reason: err.message
         });
         writeFreeState(freeStateFile, freeState);
