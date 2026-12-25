@@ -377,25 +377,69 @@ test('a tab that says it is busy is not replaced by a tab of the other account',
   });
 });
 
-test('new conversations go to the window in front, and to the other account while that one is busy', { timeout: 60000 }, async () => {
+test('new conversations all go to one account, whatever its window or tab does, until its quota is used up', { timeout: 60000 }, async () => {
   await withBridge(async ({ port, open }) => {
     const one = await open({ ...ONE, tabId: 11, front: true });
     const two = await open({ ...TWO, tabId: 21, front: false });
-    await ask(port, [user('alpha question')]);
-    // Its tab holds a conversation now and the other account's does not; the window still decides.
-    await ask(port, [user('beta question')]);
-    assert.deepEqual([one.prompts.length, two.prompts.length], [2, 0]);
+    await ask(port, [user('alpha question')], { model: 'gemini-enterprise-neon' });
     await two.setFront(true);
     await one.setFront(false);
-    await ask(port, [user('gamma question')]);
-    assert.deepEqual([one.prompts.length, two.prompts.length], [2, 1]);
-    two.delayMs = 700;
-    const slow = ask(port, [user('delta question')]);
-    await sleep(150);
-    await ask(port, [user('epsilon question')]);
+    await ask(port, [user('beta question')], { model: 'gemini-enterprise-hydrogen' });
+    assert.deepEqual([one.prompts.length, two.prompts.length], [2, 0], 'the window in front does not matter any more');
+
+    one.delayMs = 500;
+    const slow = ask(port, [user('gamma question')]);
+    await sleep(100);
+    await ask(port, [user('delta question')]);
     await slow;
-    assert.deepEqual([one.prompts.length, two.prompts.length], [3, 2], 'both accounts worked at the same time');
-  });
+    assert.deepEqual([one.prompts.length, two.prompts.length], [4, 0]);
+    assert.ok(one.prompts[3].start >= one.prompts[2].end, 'its busy tab was waited for');
+    one.delayMs = 30;
+
+    one.ws.close();
+    await sleep(50);
+    const reloading = ask(port, [user('epsilon question')]);
+    await sleep(200);
+    await one.connect();
+    await reloading;
+    assert.deepEqual([one.prompts.length, two.prompts.length], [5, 0], 'its reloading tab was waited for');
+
+    one.reply = () => QUOTA;
+    assert.match((await ask(port, [user('zeta question')])).text, /from two/);
+    one.reply = null;
+    await one.setFront(true);
+    await two.setFront(false);
+    await sleep(1500);
+    assert.match((await ask(port, [user('eta question')])).text, /from two/, 'the next account is used up too before the first gets work again');
+  }, { BRIDGE_QUOTA_COOLDOWN_MS: '1500' });
+});
+
+test('new conversations go to the other account once the one in use is closed', { timeout: 60000 }, async () => {
+  await withBridge(async ({ port, open }) => {
+    const one = await open({ ...ONE, tabId: 11, front: true });
+    const two = await open({ ...TWO, tabId: 21, front: false });
+    await ask(port, [user('first question')]);
+    one.ws.close();
+    await sleep(50);
+    const next = await ask(port, [user('second question')]);
+    assert.equal(next.status, 200, JSON.stringify(next.json));
+    assert.equal(two.prompts.length, 1);
+  }, { BRIDGE_TAB_WAIT_MS: '500' });
+});
+
+test('the account in use is still known after a restart', { timeout: 60000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-accounts-'));
+  const env = { BRIDGE_THREADS_FILE: path.join(dir, 'threads.json') };
+  await withBridge(async ({ port, open }) => {
+    await open({ ...ONE, tabId: 11, front: true });
+    await ask(port, [user('first question')]);
+  }, env);
+  await withBridge(async ({ port, open }) => {
+    await open({ ...TWO, tabId: 21, front: true });
+    await open({ ...ONE, tabId: 11, front: false });
+    assert.match((await ask(port, [user('second question')])).text, /from one/);
+  }, env);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('a new conversation stays with the window in front while its tab loads a page', { timeout: 60000 }, async () => {

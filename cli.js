@@ -431,11 +431,17 @@ const THREADS_FILE =
     ? null
     : usageLib.resolveLogPath(threadsFileEnv, statePath('threads.json'));
 const threadStoresByPlatform = new Map(); // platform -> ThreadStore
+// The login that gets all new conversations of a platform until its quota is used up.
+const loginsInUse = new Map(); // platform -> login (lib/accounts.js)
 if (THREADS_FILE) {
   const restored = loadThreadStores(THREADS_FILE, {
     warn: (message) => console.log(`\x1b[33m[Bridge] ${message}\x1b[0m`)
   });
-  for (const [key, store] of restored) threadStoresByPlatform.set(key, store);
+  for (const [key, store] of restored) {
+    threadStoresByPlatform.set(key, store);
+    const [newest] = store.threads.filter((t) => t.account).sort((a, b) => b.createdAt - a.createdAt);
+    if (newest) loginsInUse.set(key, accounts.loginOf(newest));
+  }
   const restoredCount = [...threadStoresByPlatform.values()].reduce((n, s) => n + s.threads.length, 0);
   if (restoredCount > 0) {
     console.log(`\x1b[32m[Bridge] restored ${restoredCount} conversation thread(s) from ${THREADS_FILE}\x1b[0m`);
@@ -568,7 +574,7 @@ function quotaStop(platform, thread = null) {
   const key = quotaPlatformKey(platform);
   const tabs = liveTabsFor(platform);
   const pausedUntil = (login) => quotaPauses.until(key, login);
-  const [free] = accounts.tabsForNew(tabs, pausedUntil).sort(routing.compareTabs);
+  const [free] = tabsForNewOn(platform).sort(routing.compareTabs);
   if (!thread) {
     const logins = tabs.filter(pausedUntil);
     if (free || !logins.length) return null;
@@ -937,9 +943,8 @@ function samePagePath(a, b) {
 
 /**
  * Lease rules that keep a request on the right account. A saved conversation
- * opens only in the account it was started in. A new one goes to the account
- * whose window is in front, or to another one while that is busy or out of
- * quota.
+ * opens only in the account it was started in. New ones all go to one account
+ * until its quota is used up; the window in front decides which is next.
  */
 function leaseRules(platform, thread = null) {
   const tabs = () => liveTabsFor(platform);
@@ -951,12 +956,29 @@ function leaseRules(platform, thread = null) {
       label: thread.id
     };
   }
-  const paused = (tab) => quotaPauses.until(quotaPlatformKey(platform), tab) > 0;
   return {
-    only: (tab) => accounts.tabsForNew(tabs(), paused).includes(tab),
+    only: (tab) => tabsForNewOn(platform).includes(tab),
     prefer: (tab) => accounts.rankForNew(tab, knownTabsFor(platform)),
     label: 'new'
   };
+}
+
+/** The tabs a new conversation may use, with those that left a moment ago to load a page. */
+function tabsForNewOn(platform) {
+  const key = quotaPlatformKey(platform);
+  // Mode "current" types into the chat that is open, so there the window in front decides.
+  const inUse = effectiveThreadModeForPlatform(platform) === 'current' ? null : loginsInUse.get(key);
+  return accounts.tabsForNew(knownTabsFor(platform, TAB_WAIT_MS), (tab) => quotaPauses.until(key, tab) > 0, inUse);
+}
+
+/** Keeps new work on one login; the login of `tab` takes over once that one is out of quota or gone. */
+function noteLoginInUse(platform, tab) {
+  const key = quotaPlatformKey(platform);
+  const inUse = loginsInUse.get(key);
+  // In the first minute after a restart its tabs may still be on their way back.
+  const isOpen = () =>
+    process.uptime() < 60 || knownTabsFor(platform).some((t) => accounts.sameLogin(accounts.loginOf(t), inUse));
+  if (!inUse || quotaPauses.until(key, inUse) || !isOpen()) loginsInUse.set(key, accounts.loginOf(tab));
 }
 
 /** Says in the log which account a request goes to, and which ones are left out for now. */
@@ -969,9 +991,10 @@ function logAccountInUse(platform, tab, plan) {
 }
 
 /** The open tabs of a platform, and those that left a moment ago, mostly to load another page. */
-function knownTabsFor(platform) {
+function knownTabsFor(platform, leftWithinMs = DETACHED_KEEP_MS) {
   pruneDetachedTabs();
-  return [...liveTabs(), ...[...detachedTabs.values()].map(({ tab }) => tab)].filter(ofPlatform(platform));
+  const left = [...detachedTabs.values()].filter(({ at }) => Date.now() - at < leftWithinMs);
+  return [...liveTabs(), ...left.map(({ tab }) => tab)].filter(ofPlatform(platform));
 }
 
 /**
@@ -990,7 +1013,9 @@ function acquireTabForThread(platform, thread) {
 async function acquireTabForNew(platform, options = {}) {
   throwIfQuotaStops(platform);
   try {
-    return await acquireTab(platform, { ...leaseRules(platform), ...options });
+    const lease = await acquireTab(platform, { ...leaseRules(platform), ...options });
+    noteLoginInUse(platform, lease.tab);
+    return lease;
   } catch (err) {
     // The last account with quota may have run out while this one waited.
     throwIfQuotaStops(platform);
@@ -2247,7 +2272,18 @@ async function completeChatOnce(payload, options = {}) {
       console.log(`\x1b[33m[Bridge] ${retryMessage}\x1b[0m`);
       logActivity('system', { message: retryMessage });
       try {
-        const r = await sendOnce();
+        const r = await sendOnce().catch((err) => {
+          // This time the reply was blocked, not the prompt. It gets the one
+          // retry every blocked reply gets, unless that was used up before.
+          if (!err || err.type !== 'content_policy' || !sawReplyText(err) || extra || !policyRetry.enabled) throw err;
+          const message = `${platform} blocked the model's reply; retrying once`;
+          console.log(`\x1b[33m[Bridge] ${message}\x1b[0m`);
+          logActivity('system', { message });
+          const hint = `\n\n${promptBuilder.REPLY_BLOCKED_HINT}`;
+          promptText += hint;
+          fullChars += hint.length;
+          return sendOnce();
+        });
         // Kept for diagnosis: the request succeeds, so nothing else saves it.
         saveBlockedPrompts(blocked, typedPrompts.slice(0, blockedPromptCount));
         return r;
@@ -2338,7 +2374,8 @@ async function completeChatOnce(payload, options = {}) {
             if (!third || third.type !== 'content_policy') throw third;
             third.policyRetried = true;
             third.likelyReplyBlock = true;
-            if (w.count > 0) third.withheldRetry = true;
+            // Reply text was seen: the prompt passed, so do not blame its lines.
+            if (w.count > 0 && !sawReplyText(third)) third.withheldRetry = true;
             return await retryWithoutNewOutputs(third, hint);
           }
         }

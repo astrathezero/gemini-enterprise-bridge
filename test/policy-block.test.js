@@ -25,6 +25,7 @@ test('policyBlockNotice without reasons is the plain content_policy notice', () 
   );
   assert.ok(!notice.includes('content_policy:'), notice);
   assert.match(notice, /This message comes from the bridge, not the model/);
+  assert.match(notice, /Gemini did not say what triggered the block/);
   assert.match(notice, /contains personal data \(national\/tax ID or bank numbers, names with salaries\) or credentials/);
   assert.match(notice, /Do not repeat the same request or re-read the same content/);
   assert.ok(!notice.includes('\n'), 'notice is one paragraph');
@@ -498,8 +499,8 @@ test('policyRetrySettings / isLikelyReplyBlock: on by default with a 10 s floor'
 test('policyBlockNotice for a reply block tells the agent its tool results were fine', () => {
   const notice = policyBlockNotice({ reasons: ['CUSTOMER_POLICY_VIOLATION'], likelyReplyBlock: true, policyRetried: true });
   assert.match(notice, /^\[gemini-bridge\] BLOCKED BY GEMINI ENTERPRISE POLICY \(content_policy: CUSTOMER_POLICY_VIOLATION\)\. /);
-  assert.match(notice, /rejected the model's own reply rather than your prompt/);
-  assert.match(notice, /twice \(the bridge already retried once\)/);
+  assert.match(notice, /about the model's own reply rather than your prompt/);
+  assert.match(notice, /it came again when the bridge retried/);
   assert.match(notice, /Your tool results were probably fine/);
   assert.ok(!/Do not repeat the same request/.test(notice), notice);
   assert.ok(!notice.includes('\n'));
@@ -588,7 +589,7 @@ test('a late block (likely the reply) is retried once; an early block (the promp
   await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
   r = await ask('second question');
   assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
-  assert.match(r.json.choices[0].message.content, /rejected the model's own reply/);
+  assert.match(r.json.choices[0].message.content, /about the model's own reply/);
   assert.equal(tab.prompts.length, 2);
   tab.ws.close();
   await waitFor(base, async () => (await getStatus(base)).tabs.length === 0, 'tab gone');
@@ -877,6 +878,39 @@ test('a withheld retry blocked after reply text keeps the tool outputs and repor
   assert.equal(tab.prompts.length, 2, 'the second prompt itself passed');
 });
 
+for (const [name, last, status] of [
+  ['passes', { text: 'the retry passed' }, 'the retry passed'],
+  ['is blocked too', { delayMs: 0, block: true, partialReply: 'The file sets' }, null]
+]) {
+  test(`a reply blocked after the tool outputs were left out is retried once with the hint, which ${name}`, { timeout: 60000 }, async (t) => {
+    const { LEFT_OUT_NOTE } = require('../lib/withhold');
+    const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '10000', BRIDGE_POLICY_WITHHOLD: '1' });
+    t.after(() => stopBridge(bridge));
+    const { base, port } = bridge;
+    const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s27', [
+      { delayMs: 0, block: true },
+      { delayMs: 0, block: true, partialReply: 'The file sets' },
+      last
+    ]);
+    t.after(() => tab.ws.close());
+    await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+    const messages = [
+      { role: 'user', content: 'show the last commit' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'shell', arguments: '{"command":"git log -1"}' } }] },
+      { role: 'tool', tool_call_id: 'call_1', content: 'abc1234 a commit' }
+    ];
+    const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages });
+    if (status) assert.equal(r.json.choices[0].message.content, status);
+    else {
+      assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+      assert.match(r.json.choices[0].message.content, /about the model's own reply rather than your prompt/);
+    }
+    assert.equal(tab.prompts.length, 3);
+    assert.ok(tab.prompts[1].text.includes(LEFT_OUT_NOTE));
+    assert.ok(tab.prompts[2].text.includes(LEFT_OUT_NOTE) && tab.prompts[2].text.endsWith(REPLY_BLOCKED_HINT));
+  });
+}
+
 test('tool outputs the policy keeps rejecting are left out for good, and only those', { timeout: 60000 }, async (t) => {
   const fs = require('fs');
   const os = require('os');
@@ -1011,6 +1045,23 @@ test('a new-thread request blocked late twice falls back to a third attempt in a
     async () => bridge.output().includes('blocked the reply again; retrying once in a new thread with 1 policy-sensitive span(s) withheld'),
     'third-attempt withheld retry log line'
   );
+});
+
+test('a third attempt blocked in the middle of the reply is reported as a reply block, not as a rejected prompt', { timeout: 60000 }, async (t) => {
+  const bridge = await startBridge({ BRIDGE_POLICY_RETRY_MIN_MS: '300', BRIDGE_POLICY_WITHHOLD: '1' });
+  t.after(() => stopBridge(bridge));
+  const { base, port } = bridge;
+  const tab = await connectScriptedTab(port, 'https://vertexaisearch.cloud.google/us/home/cid/abc-123/r/session/s24', [
+    { delayMs: 400, block: true },
+    { delayMs: 400, block: true },
+    { delayMs: 400, block: true, partialReply: 'The file sets' }
+  ]);
+  t.after(() => tab.ws.close());
+  await waitFor(base, async () => (await getStatus(base)).tabs.length === 1, 'tab connected');
+  const r = await postJson(base, '/v1/chat/completions', { model: 'gemini-enterprise', messages: RISKY_MESSAGES });
+  assertOpenAINotice(r, { reason: 'CUSTOMER_POLICY_VIOLATION' });
+  assert.match(r.json.choices[0].message.content, /about the model's own reply rather than your prompt/);
+  assert.equal(tab.prompts.length, 3);
 });
 
 test('a new-thread request blocked late every time ends with one attempt without the tool outputs', { timeout: 60000 }, async (t) => {
