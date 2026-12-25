@@ -463,6 +463,57 @@ for (const [label, title, pageError] of [
   });
 }
 
+test('background.js recoverErrorAndConfirmTabs moves a no_access tab to the remembered home of another app id, and leaves it alone when the remembered home has the same app id', async () => {
+  const deniedHome = 'https://vertexaisearch.cloud.google/us/home/cid/denied-789';
+  const rememberedHome = 'https://vertexaisearch.cloud.google/us/home/cid/other-456';
+  const lastGoodHome = 'https://vertexaisearch.cloud.google/us/home/cid/last-good-111';
+  const tab = { id: 7, windowId: 1, url: deniedHome, title: 'Gemini Enterprise', status: 'complete' };
+
+  // Remembered home (different app id) wins over lastGoodUrl.
+  const moves = createBackgroundHarness({
+    stored: {
+      enterpriseHomeUrl: rememberedHome,
+      tabHealthState: { 7: { platform: 'Gemini Enterprise', lastGoodUrl: lastGoodHome, consecutiveRecovers: 0 } }
+    },
+    existingTabs: [tab],
+    sendMessageImpl: async () => errorPing(tab, { pageError: 'no_access' })
+  });
+  assert.equal(
+    await moves.ctx.recoverErrorAndConfirmTabs({
+      connected: true,
+      tabs: [{ tabId: 7, platform: 'Gemini Enterprise', ready: false, pageError: 'no_access' }]
+    }),
+    1
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(moves.updatedTabs)), [
+    { id: 7, opts: { url: rememberedHome, autoDiscardable: false } }
+  ]);
+  assert.deepEqual(moves.reloadedTabs, []);
+  assert.equal(moves.storageData.tabHealthState['7'].consecutiveRecovers, 1);
+
+  // Remembered home has the same app id as the denied page, and lastGoodUrl
+  // is that same page too: leave the tab alone, no navigation, no reload,
+  // and no recovery counted.
+  const leaves = createBackgroundHarness({
+    stored: {
+      enterpriseHomeUrl: deniedHome,
+      tabHealthState: { 7: { platform: 'Gemini Enterprise', lastGoodUrl: deniedHome, consecutiveRecovers: 0 } }
+    },
+    existingTabs: [tab],
+    sendMessageImpl: async () => errorPing(tab, { pageError: 'no_access' })
+  });
+  assert.equal(
+    await leaves.ctx.recoverErrorAndConfirmTabs({
+      connected: true,
+      tabs: [{ tabId: 7, platform: 'Gemini Enterprise', ready: false, pageError: 'no_access' }]
+    }),
+    0
+  );
+  assert.deepEqual(leaves.updatedTabs, []);
+  assert.deepEqual(leaves.reloadedTabs, []);
+  assert.equal(leaves.storageData.tabHealthState['7'].consecutiveRecovers, 0);
+});
+
 test('background.js recoverErrorAndConfirmTabs skips a tab with a usable input box (normal form/chat page)', async () => {
   const tab = {
     id: 7,
@@ -751,6 +802,21 @@ test('background.js onUpdated protects de.aipass.net tabs and records healthy ta
   assert.equal(h.storageData.tabHealthState['11'].lastGoodUrl, 'https://de.aipass.net/chat');
 });
 
+test('background.js onUpdated alone no longer stores enterpriseHomeUrl', async () => {
+  const h = createBackgroundHarness();
+  h.notifyTabUpdated({
+    id: 11,
+    windowId: 1,
+    url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123',
+    title: 'Gemini Enterprise',
+    autoDiscardable: true
+  });
+  // Wait until the listener's async health recording has run.
+  await waitFor(() => h.storageData.tabHealthState && h.storageData.tabHealthState['11']);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(h.storageData.enterpriseHomeUrl, undefined);
+});
+
 test('background.js relays BRIDGE_TICK every 500ms while a prompt is in flight, and stops on finish/close', async () => {
   const h = createBackgroundHarness();
   const sender = (id) => ({ tab: { id, url: 'https://vertexaisearch.cloud.google/us/home/cid/abc-123' } });
@@ -964,6 +1030,8 @@ function createEnterpriseDomHarness() {
         if (actual === null || actual.toLowerCase() !== expected.toLowerCase()) return false;
       } else if (op === '*=') {
         if (actual === null || !actual.toLowerCase().includes(expected.toLowerCase())) return false;
+      } else if (op === '^=') {
+        if (actual === null || !actual.toLowerCase().startsWith(expected.toLowerCase())) return false;
       }
     }
     if (stripped.includes('.')) {
@@ -1066,6 +1134,12 @@ function createContentHarness({
   accountName = 'Test User',
   accountTitle = null,
   accountId = null,
+  // Omit the .nav-account-name label, and/or add a button carrying this
+  // aria-label (an account button, or a long prompt mentioning an account).
+  withNavAccount = true,
+  accountButtonLabel = null,
+  // Page text placed inside the app shadow root (not in the light DOM).
+  shadowText = '',
   // Delay before the submitted prompt's turn renders, so the monitor
   // runs while only the previous answer is on the page.
   newTurnDelayMs = 0
@@ -1506,15 +1580,20 @@ function createContentHarness({
     appShadow.appendChild(searchBar);
 
     // Signed-in nav account label: a display name, not an email.
-    const nav = new Element('nav');
-    const navAccountEl = new Element('div', {
-      class: 'nav-account-name',
-      title: accountTitle || accountName,
-      ...(accountId ? { 'data-identifier': accountId } : {})
-    });
-    navAccountEl.textContent = accountName;
-    nav.appendChild(navAccountEl);
-    appShadow.appendChild(nav);
+    if (withNavAccount) {
+      const nav = new Element('nav');
+      const navAccountEl = new Element('div', {
+        class: 'nav-account-name',
+        title: accountTitle || accountName,
+        ...(accountId ? { 'data-identifier': accountId } : {})
+      });
+      navAccountEl.textContent = accountName;
+      nav.appendChild(navAccountEl);
+      appShadow.appendChild(nav);
+    }
+    if (accountButtonLabel !== null) {
+      appShadow.appendChild(new Element('button', { 'aria-label': accountButtonLabel }));
+    }
 
     sendBtn.addEventListener('click', () => {
       submittedPrompt = editor.textContent;
@@ -1604,6 +1683,11 @@ function createContentHarness({
     const notFound = new Element('div');
     notFound.textContent = '404 Nothing here';
     appShadow.appendChild(notFound);
+  }
+  if (shadowText) {
+    const shadowTextEl = new Element('div');
+    shadowTextEl.textContent = shadowText;
+    appShadow.appendChild(shadowTextEl);
   }
 
   // Previous turn already on the page (a finished, SUCCEEDED answer),
@@ -2155,6 +2239,103 @@ test('content.js detectPageError also reads body text, ignores the bare-root 404
     assert.equal(ping.hasInputBox, true);
     assert.equal(ping.pageError, null);
     assert.equal(ping.ready, true);
+  } finally {
+    withInput.cleanup();
+  }
+});
+
+test('content.js reports pageError no_access in HELLO/ping for the permission text, in light DOM and in a shadow root, but not with a chat input', async () => {
+  const noAccessText = '"WidgetService.LookupWidgetConfig" error: The caller does not have permission';
+
+  const lightDom = createContentHarness({ withInput: false, bodyText: noAccessText });
+  try {
+    await waitFor(() => lightDom.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = lightDom.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.equal(hello.pageError, 'no_access');
+    assert.equal(hello.ready, false);
+    const ping = await lightDom.ping();
+    assert.equal(ping.pageError, 'no_access');
+    assert.equal(ping.ready, false);
+    assert.equal(ping.hasInputBox, false);
+  } finally {
+    lightDom.cleanup();
+  }
+
+  const shadowDom = createContentHarness({ withInput: false, shadowText: noAccessText });
+  try {
+    await waitFor(() => shadowDom.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = shadowDom.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.equal(hello.pageError, 'no_access');
+    assert.equal(hello.ready, false);
+    const ping = await shadowDom.ping();
+    assert.equal(ping.pageError, 'no_access');
+    assert.equal(ping.ready, false);
+  } finally {
+    shadowDom.cleanup();
+  }
+
+  // Same text, but a chat input exists: not a no-access page.
+  const withInput = createContentHarness({ shadowText: noAccessText });
+  try {
+    await waitFor(() => withInput.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = withInput.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.equal(hello.pageError, null);
+    const ping = await withInput.ping();
+    assert.equal(ping.hasInputBox, true);
+    assert.equal(ping.pageError, null);
+    assert.equal(ping.ready, true);
+  } finally {
+    withInput.cleanup();
+  }
+});
+
+test('content.js fails a prompt at once with a no_access ERROR on a no-access page', async () => {
+  const h = createContentHarness({
+    withInput: false,
+    shadowText: '"WidgetService.LookupWidgetConfig" error: The caller does not have permission'
+  });
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    const start = Date.now();
+    await h.getWs().onmessage({
+      data: JSON.stringify({ type: 'PROMPT', id: 'p-no-access', text: 'Hello Enterprise', safeMode: false })
+    });
+    const elapsed = Date.now() - start;
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR');
+    assert.ok(error, 'ERROR frame should be sent');
+    assert.equal(error.id, 'p-no-access');
+    assert.equal(error.errorType, 'no_access');
+    assert.equal(error.code, 'no_access');
+    assert.equal(
+      error.message,
+      'Gemini Enterprise: the account of this tab has no permission to open this page; it belongs to another account.'
+    );
+    assert.ok(elapsed < 5000, `no-access prompt should fail well under 5s, took ${elapsed}ms`);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('content.js reports the Enterprise home URL only from a page with a chat input', async () => {
+  const noInput = createContentHarness({ withInput: false });
+  try {
+    await waitFor(() => noInput.sentOverWs.some((m) => m.type === 'HELLO'));
+    assert.equal(noInput.runtimeMessages.some((m) => m.type === 'ENTERPRISE_HOME_URL'), false);
+    // The periodic retry must not report it either while there is no input,
+    // and must not consume the report: it is still gated, not yet reported.
+    noInput.fireStatusTimer();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(noInput.runtimeMessages.some((m) => m.type === 'ENTERPRISE_HOME_URL'), false);
+  } finally {
+    noInput.cleanup();
+  }
+
+  const withInput = createContentHarness();
+  try {
+    await waitFor(() => withInput.sentOverWs.some((m) => m.type === 'HELLO'));
+    const report = withInput.runtimeMessages.find((m) => m.type === 'ENTERPRISE_HOME_URL');
+    assert.ok(report, 'home URL should be reported from a ready chat page');
+    assert.equal(report.url, 'https://vertexaisearch.cloud.google/us/home/cid/enterprise-123');
   } finally {
     withInput.cleanup();
   }
@@ -3436,6 +3617,52 @@ test('content.js reports the unmasked ENTERPRISE_LAST_ACCOUNT while HELLO/STATUS
     assert.equal(report.account.id, '000000000000000000001');
   } finally {
     h.cleanup();
+  }
+});
+
+test('content.js does not read the account from a long prompt button label, but still reads a real "Google Account:" button', async () => {
+  const longPromptLabel =
+    'Agent task: check my Google Account settings, then run the local script with width 72.5@24 and ' +
+    'report the whole output back as a new chat message when done. Keep checking every file thoroughly ' +
+    'before you stop, and include the full output in the reply so nothing is truncated at all.';
+  assert.ok(longPromptLabel.length > 200);
+
+  // With .nav-account-name present, the long prompt button changes nothing.
+  const withNav = createContentHarness({ accountButtonLabel: longPromptLabel });
+  try {
+    await waitFor(() => withNav.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = withNav.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.equal(hello.version, '2.2.3-accounts');
+    assert.equal(hello.signedIn, true);
+    assert.equal(hello.account, 'Test User');
+  } finally {
+    withNav.cleanup();
+  }
+
+  // Without it, the prompt label is not an account: signed in, account null.
+  const withoutNav = createContentHarness({ withNavAccount: false, accountButtonLabel: longPromptLabel });
+  try {
+    await waitFor(() => withoutNav.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = withoutNav.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.equal(hello.signedIn, true);
+    assert.equal(hello.account, null);
+    assert.equal(JSON.stringify(hello).includes('72.5@24'), false);
+  } finally {
+    withoutNav.cleanup();
+  }
+
+  // A button whose label starts with "Google Account" is still read.
+  const accountButton = createContentHarness({
+    withNavAccount: false,
+    accountButtonLabel: 'Google Account: Test User (test@example.com)'
+  });
+  try {
+    await waitFor(() => accountButton.sentOverWs.some((m) => m.type === 'HELLO'));
+    const hello = accountButton.sentOverWs.find((m) => m.type === 'HELLO');
+    assert.equal(hello.signedIn, true);
+    assert.equal(hello.account, 'te***@example.com');
+  } finally {
+    accountButton.cleanup();
   }
 });
 

@@ -1086,7 +1086,7 @@ test('a proactively compacted conversation keeps its compaction on the withheld 
 /* ---------------- saved thread in an Enterprise app no tab can reach ---------------- */
 
 test('a saved thread in another Enterprise app (no tab on it) starts a new thread instead of opening a 403 page', { timeout: 60000 }, async (t) => {
-  const bridge = await startBridge({});
+  const bridge = await startBridge({ BRIDGE_TAB_WAIT_MS: '300' });
   t.after(() => stopBridge(bridge));
   const { base, port } = bridge;
   const oldApp = 'https://vertexaisearch.cloud.google/us/home/cid/old-app-1/r/session/s20';

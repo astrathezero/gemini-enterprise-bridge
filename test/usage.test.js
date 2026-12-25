@@ -278,6 +278,24 @@ test('recordQuotaEvent closes the window, and the next window restarts at the fi
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('quota windows are kept per account, also after a restart', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-'));
+  const file = path.join(dir, 'usage.jsonl');
+  const platform = 'Gemini Enterprise';
+  const at = (hm) => `2026-01-15T${hm}:00.000Z`;
+  let rec = new usage.UsageRecorder({ filePath: file });
+  const request = (account, hm, sent) => rec.record({ at: at(hm), platform, account, model: 'm', usage: WINDOW_USAGE({ sent }) });
+  request('Two', '09:50', 7);
+  request('One', '10:00', 100);
+  rec = new usage.UsageRecorder({ filePath: file });
+  request('Two', '10:10', 8);
+  const { window } = rec.recordQuotaEvent(platform, at('10:30'), 'One');
+  assert.deepEqual([window.since, window.requests, window.sent_tokens], [at('10:00'), 1, 100]);
+  const other = rec.summary().quota_windows['Gemini Enterprise:Two'];
+  assert.deepEqual([other.since, other.requests, other.sent_tokens, other.last_quota_at], [at('09:50'), 2, 15, null]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('quota windows are kept in memory when no log file is set', () => {
   const rec = new usage.UsageRecorder();
   rec.record({ platform: 'Claude', model: 'm', usage: WINDOW_USAGE({ sent: 10, out: 3, transcript: 40 }) });

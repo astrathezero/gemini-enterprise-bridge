@@ -238,7 +238,7 @@ test('tagged quota_exceeded ERROR becomes 429 on both APIs and blocks follow-ups
 
   await waitFor(
     base,
-    async () => bridge.output().includes('[Bridge] Gemini Enterprise quota reached; refusing requests for 30 min'),
+    async () => /\[Bridge\] Gemini Enterprise quota reached for .+; not sending there until \d{2}:\d{2}/.test(bridge.output()),
     'quota cooldown log line'
   );
 

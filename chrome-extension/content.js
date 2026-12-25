@@ -651,18 +651,22 @@
         if (queryDeep('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"]')) {
           return { signedIn: false, account: null };
         }
-        const accountEl = queryDeep(
-          'a[href*="SignOutOptions"], button[aria-label*="Google Account" i], button[aria-label*="บัญชี Google" i]'
-        );
-        if (accountEl) {
-          const raw = accountEl.getAttribute('aria-label') || '';
-          return { signedIn: true, account: raw ? maskAccount(raw) : null };
-        }
-        // The nav account label may be a display name, not an email.
+        // The nav account label may be a display name, not an email. Read it
+        // first: a chat-history/copy button can carry a whole prompt as its
+        // aria-label, mentioning "Google Account" without being the account.
         const navAccountEl = queryDeep('.nav-account-name') || document.querySelector('.nav-account-name');
         if (navAccountEl) {
           const raw = (navAccountEl.getAttribute('title') || navAccountEl.innerText || navAccountEl.textContent || '').trim();
-          return { signedIn: true, account: maskAccount(raw) };
+          if (raw) return { signedIn: true, account: maskAccount(raw) };
+        }
+        const accountEl = queryDeep(
+          'a[href*="SignOutOptions"], button[aria-label^="Google Account" i], button[aria-label^="บัญชี Google" i]'
+        );
+        if (accountEl) {
+          const raw = accountEl.getAttribute('aria-label') || '';
+          // A very long label is a prompt, not an account name.
+          if (raw.length > 200) return { signedIn: true, account: null };
+          return { signedIn: true, account: raw ? maskAccount(raw) : null };
         }
         if (currentAdapter && currentAdapter.findInputBox()) {
           return { signedIn: true, account: null };
@@ -2354,11 +2358,46 @@
     return null;
   }
 
+  // Text including open shadow roots, which body.innerText leaves out: the
+  // Enterprise permission error can sit inside a shadow root.
+  function collectDeepPageText(limit) {
+    let out = '';
+    const walk = (node) => {
+      if (!node || out.length >= limit) return;
+      if (node.nodeType === 3) {
+        out += String(node.nodeValue || node.textContent || '');
+        return;
+      }
+      if (node.nodeType === 1) {
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') return;
+      }
+      for (const child of node.childNodes || []) {
+        walk(child);
+        if (out.length >= limit) return;
+      }
+      if (node.shadowRoot) walk(node.shadowRoot);
+    };
+    walk(document.body || document.documentElement || document);
+    return out.slice(0, limit);
+  }
+
   function detectPageError() {
     try {
       if (!currentAdapter || currentAdapter.findInputBox()) return null;
     } catch {
       return null;
+    }
+    if (platform === 'Gemini Enterprise') {
+      try {
+        // The error takes the place of the whole app, so such a page holds
+        // little else; a chat that quotes it while it loads holds more.
+        const limit = 1500;
+        const deepText = collectDeepPageText(limit);
+        if (deepText.length < limit && /LookupWidgetConfig|The caller does not have permission/i.test(deepText)) {
+          return 'no_access';
+        }
+      } catch {}
     }
     const title = currentPageTitle();
     const fromTitle = matchErrorOrConfirmTitle(title);
@@ -3857,6 +3896,9 @@
   }
 
   function reportEnterpriseHomeUrl() {
+    // Only a page this account can open (chat ready) is its home. Do not mark
+    // it reported yet, so the periodic call reports it once the chat appears.
+    if (!enterpriseChatReady()) return;
     const url = enterpriseHomeUrl();
     if (!url || url === lastReportedEnterpriseHomeUrl) return;
     lastReportedEnterpriseHomeUrl = url;
@@ -3873,8 +3915,8 @@
       if (el && elements.indexOf(el) === -1) elements.push(el);
     };
     push(queryDeep('a[href*="SignOutOptions"]'));
-    push(queryDeep('button[aria-label*="Google Account" i]'));
-    push(queryDeep('button[aria-label*="บัญชี Google" i]'));
+    push(queryDeep('button[aria-label^="Google Account" i]'));
+    push(queryDeep('button[aria-label^="บัญชี Google" i]'));
     push(queryDeep('.nav-account-name'));
     if (!elements.length) return null;
 
@@ -4078,15 +4120,31 @@
     // chat-shaped /home/cid/... URL may just still be mounting its editor,
     // so it gets the full input wait; the bare-root 404 shape fails fast.
     if (platform === 'Gemini Enterprise' && !enterpriseChatReady()) {
-      await waitFor(() => currentAdapter.findInputBox(), enterpriseHomeUrl() ? 20000 : 3000);
+      await waitFor(
+        () => currentAdapter.findInputBox() || detectPageError() === 'no_access',
+        enterpriseHomeUrl() ? 20000 : 3000
+      );
       if (!enterpriseChatReady()) {
-        sendToServer({
-          type: 'ERROR',
-          id,
-          message:
-            'Gemini Enterprise is not ready: this page has no chat input (not a chat page). Open the Gemini Enterprise /home/cid/... URL and try again.',
-          url: location.href
-        });
+        const noAccess = detectPageError() === 'no_access';
+        sendToServer(
+          noAccess
+            ? {
+                type: 'ERROR',
+                id,
+                message:
+                  'Gemini Enterprise: the account of this tab has no permission to open this page; it belongs to another account.',
+                errorType: 'no_access',
+                code: 'no_access',
+                url: location.href
+              }
+            : {
+                type: 'ERROR',
+                id,
+                message:
+                  'Gemini Enterprise is not ready: this page has no chat input (not a chat page). Open the Gemini Enterprise /home/cid/... URL and try again.',
+                url: location.href
+              }
+        );
         signalPromptFinish();
         noteActivity();
         isGenerating = false;
@@ -4348,7 +4406,7 @@
       socket.send(
         JSON.stringify({
           type: 'HELLO',
-          version: '2.2.2-no-chip-wait',
+          version: '2.2.3-accounts',
           capabilities: ['threads', 'prompt-ids', 'tab-id'],
           ...(Number.isInteger(tabId) ? { tabId } : {}),
           ...(inFlightPromptId ? { activePromptId: inFlightPromptId } : {}),

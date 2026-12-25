@@ -28,6 +28,8 @@ const pii = require('./lib/pii');
 const usageLib = require('./lib/usage');
 const { BlockedPromptStore, resolveBlockedDir } = require('./lib/blocked');
 const { TabPool, ThreadLocks } = require('./lib/tabpool');
+const accounts = require('./lib/accounts');
+const { QuotaPauses } = require('./lib/quota');
 const { statePath } = require('./lib/statedir');
 const redactSecrets = redactModule.redactSecrets;
 const isRedactEnabled = redactModule.isRedactEnabled;
@@ -318,10 +320,10 @@ ENVIRONMENT:
   BRIDGE_BUSY_WAIT_MS       how long a request waits for a busy webchat tab
                             (tab_busy) to free up before failing
                             (default: 180000, 0 = fail fast)
-  BRIDGE_QUOTA_COOLDOWN_MS  ms to refuse new requests (HTTP 429, before
-                            typing anything) after Gemini Enterprise
-                            reports the daily quota is used up
-                            (default: 1800000, 0 = off)
+  BRIDGE_QUOTA_COOLDOWN_MS  ms to send nothing to an account after Gemini
+                            Enterprise reports its daily quota is used up
+                            (default: until the quota resets at midnight
+                            Pacific time, 0 = keep sending)
   BRIDGE_SUGGESTIONS        Gemini Enterprise follow-up chips: question
                             (default) | text | off
   BRIDGE_SUGGESTIONS_WAIT_MS how long to wait for the suggestion chips
@@ -379,7 +381,7 @@ const MAX_PARALLEL = envInt('BRIDGE_MAX_PARALLEL', 0);
 const BUSY_WAIT_MS = envInt('BRIDGE_BUSY_WAIT_MS', 180000);
 // How long new requests are refused (HTTP 429, before anything is typed)
 // after Gemini Enterprise reports the daily quota is used up (0 = off).
-const QUOTA_COOLDOWN_MS = envInt('BRIDGE_QUOTA_COOLDOWN_MS', 1800000);
+const QUOTA_COOLDOWN_MS = envInt('BRIDGE_QUOTA_COOLDOWN_MS', null); // null = until the daily reset
 const TOOL_STYLE_SETTING = promptBuilder.normalizeToolStyle(process.env.BRIDGE_TOOL_STYLE || 'auto');
 
 /** Prompt style for a platform: BRIDGE_TOOL_STYLE, resolved per platform. */
@@ -490,93 +492,116 @@ class BridgeError extends Error {
   }
 }
 
-// Gemini Enterprise daily quota: once the usage-limit card appears every
-// further prompt would fail the same way, so the bridge refuses new
-// requests for BRIDGE_QUOTA_COOLDOWN_MS instead of typing each one into
-// the page for the harness to retry. Keyed like the thread stores / tab
-// pool (canonical platform name), so Enterprise variants share one block.
-const quotaBlockedUntil = new Map(); // platform key -> timestamp (ms)
-// Quota events still to be written to the usage log for a platform. The
-// event is only recorded (and printed) once the triggering request's failed
-// line has been logged, so the window it closes includes that failure;
-// completeChat / the raw-prompt path flush it via flushPendingQuotaEvent().
-const pendingQuotaEvents = new Set(); // platform keys with an unrecorded quota event
-const quotaEventReportedAt = new Map(); // platform key -> timestamp (ms) of the last marked quota event
-const QUOTA_EVENT_DEDUP_MS = 10 * 60 * 1000; // with a 0ms cooldown, one event per 10 min per platform
+// Gemini Enterprise daily quota: once the usage-limit card appears, every
+// further prompt to that account fails the same way. The bridge leaves the
+// account alone until its quota is back (lib/quota.js) instead of typing each
+// request into the page for the harness to retry; other accounts go on.
+const quotaPauses = new QuotaPauses({ cooldownMs: QUOTA_COOLDOWN_MS });
+// Quota refusals still to be written to the usage log. The event is only
+// recorded (and printed) once the triggering request's failed line has been
+// logged, so the window it closes includes that failure; completeChat / the
+// raw-prompt path flush it via flushPendingQuotaEvent().
+const pendingQuotaEvents = new Set(); // quotaEventKey() of each unrecorded refusal
+const quotaEventReportedAt = new Map(); // same key -> timestamp (ms) of the last recorded quota event
+const QUOTA_EVENT_DEDUP_MS = 10 * 60 * 1000; // with pauses off, one event per 10 min and account
 
 function quotaPlatformKey(platform) {
   return routing.normalizePlatformName(platform) || platform || 'Gemini';
 }
 
-function activeQuotaBlockedUntil(platform) {
-  const key = quotaPlatformKey(platform);
-  const until = quotaBlockedUntil.get(key) || 0;
-  if (!until) return 0;
-  if (until <= Date.now()) {
-    quotaBlockedUntil.delete(key);
-    return 0;
-  }
-  return until;
+function quotaEventKey(platform, login) {
+  return `${quotaPlatformKey(platform)} ${accounts.loginLabel(login)}`;
 }
 
+const secondsUntil = (at) => Math.max(1, Math.ceil((at - Date.now()) / 1000));
+
 /**
- * Records a quota failure: starts (or extends) the platform's cooldown,
- * stamps retryAfterSec on the error for the Retry-After header, and logs
- * once when a cooldown starts. It also marks a quota event for the usage
- * log (flushed by flushPendingQuotaEvent once the triggering request's
- * failed line is recorded): when a new cooldown starts, or — with a 0ms
- * cooldown (no refusal) — when the platform was not reported over quota
- * within the last 10 minutes, so a retry storm logs one event, not dozens.
+ * Records a quota refusal: pauses the account of `tab`, stamps retryAfterSec
+ * on the error for the Retry-After header, and logs once when the pause
+ * starts. It also marks a quota event for the usage log (flushed by
+ * flushPendingQuotaEvent once the triggering request's failed line is
+ * recorded): when a pause starts, or — with pauses off — when the account was
+ * not reported over quota within the last 10 minutes, so a retry storm logs
+ * one event, not dozens.
  */
-function noteQuotaExceeded(platform, err) {
+function noteQuotaExceeded(platform, tab, err) {
   if (!platform) return err;
   const key = quotaPlatformKey(platform);
-  const now = Date.now();
-  if (QUOTA_COOLDOWN_MS > 0) {
-    const alreadyBlocked = (quotaBlockedUntil.get(key) || 0) > now;
-    quotaBlockedUntil.set(key, now + QUOTA_COOLDOWN_MS);
-    if (err) err.retryAfterSec = Math.max(1, Math.ceil(QUOTA_COOLDOWN_MS / 1000));
-    if (!alreadyBlocked) {
+  const eventKey = quotaEventKey(key, tab);
+  const wasPaused = quotaPauses.until(key, tab) > 0;
+  const until = quotaPauses.pause(key, tab);
+  if (until) {
+    if (err) err.retryAfterSec = secondsUntil(until);
+    if (!wasPaused) {
       console.log(
-        `\x1b[33m[Bridge] ${key} quota reached; refusing requests for ${Math.ceil(QUOTA_COOLDOWN_MS / 60000)} min\x1b[0m`
+        `\x1b[33m[Bridge] ${key} quota reached for ${accounts.loginLabel(tab)}; not sending there until ${quotaTimeLabel(until)}\x1b[0m`
       );
-      pendingQuotaEvents.add(key);
+      pendingQuotaEvents.add(eventKey);
     }
-  } else {
-    let lastReportedAt = quotaEventReportedAt.get(key) || 0;
-    // After a restart the recorder may have seeded the last quota time from
-    // the log file; that counts as reported too.
-    try {
-      const seeded = usageRecorder.summary().quota_windows[key];
-      const seededMs = seeded && seeded.last_quota_at ? Date.parse(seeded.last_quota_at) : 0;
-      if (seededMs > lastReportedAt) lastReportedAt = seededMs;
-    } catch {}
-    if (now - lastReportedAt >= QUOTA_EVENT_DEDUP_MS) {
-      quotaEventReportedAt.set(key, now);
-      pendingQuotaEvents.add(key);
-    }
+    return err;
+  }
+  // After a restart the last refusal may be known from the log file; that
+  // counts as reported too.
+  const logged = usageRecorder.openQuotaEvents().find((e) => quotaEventKey(e.platform, e) === eventKey);
+  const lastReportedAt = Math.max(quotaEventReportedAt.get(eventKey) || 0, logged ? logged.at : 0);
+  if (Date.now() - lastReportedAt >= QUOTA_EVENT_DEDUP_MS) {
+    quotaEventReportedAt.set(eventKey, Date.now());
+    pendingQuotaEvents.add(eventKey);
   }
   return err;
 }
 
-function quotaTimeLabel(until) {
+/** "15:00" for a time today, "15:00 tomorrow" for a later one. */
+function quotaTimeLabel(until, tomorrow = 'tomorrow') {
   const when = new Date(until);
-  const hh = String(when.getHours()).padStart(2, '0');
-  const mm = String(when.getMinutes()).padStart(2, '0');
-  return `${hh}:${mm}`;
+  const time = [when.getHours(), when.getMinutes()].map((n) => String(n).padStart(2, '0')).join(':');
+  return when.toDateString() === new Date().toDateString() ? time : `${time} ${tomorrow}`;
 }
 
-function quotaBlockedMessage(platform, until) {
-  return `${quotaPlatformKey(platform)} daily quota reached; not sending until ${quotaTimeLabel(until)} (local) — set BRIDGE_QUOTA_COOLDOWN_MS=0 or restart the bridge to retry sooner`;
+/**
+ * Why a request cannot be sent now, or null when it can: the account of its
+ * saved conversation (`thread`) is out of quota, or, for a new conversation,
+ * every account that is open. `other` names an account that has quota left and
+ * could take the conversation over.
+ */
+function quotaStop(platform, thread = null) {
+  const key = quotaPlatformKey(platform);
+  const tabs = liveTabsFor(platform);
+  const pausedUntil = (login) => quotaPauses.until(key, login);
+  const [free] = accounts.tabsForNew(tabs, pausedUntil).sort(routing.compareTabs);
+  if (!thread) {
+    const logins = tabs.filter(pausedUntil);
+    if (free || !logins.length) return null;
+    return {
+      until: Math.min(...logins.map(pausedUntil)),
+      label: [...new Set(logins.map(accounts.loginLabel))].join(', '),
+      logins,
+      other: null
+    };
+  }
+  const login = accounts.tabsForThread(thread, tabs)[0] || thread;
+  const until = pausedUntil(login);
+  if (!until) return null;
+  return { until, label: accounts.loginLabel(login), logins: [login], other: free ? accounts.loginLabel(free) : null };
 }
 
-/** Throws the 429 the caller gets while the platform's quota cooldown runs. */
-function throwIfQuotaBlocked(platform) {
-  const until = activeQuotaBlockedUntil(platform);
-  if (!until) return;
-  const err = new BridgeError(quotaBlockedMessage(platform, until), 429, 'quota_exceeded');
-  err.retryAfterSec = Math.max(1, Math.ceil((until - Date.now()) / 1000));
-  throw err;
+function quotaBlockedMessage(platform, stop) {
+  const other = stop.other
+    ? ` This conversation belongs to that account; ${stop.other} still has quota and takes new conversations.`
+    : '';
+  return `${quotaPlatformKey(platform)} (${stop.label}) daily quota reached; not sending until ${quotaTimeLabel(stop.until)} (local).${other} Set BRIDGE_QUOTA_COOLDOWN_MS=0 to keep sending anyway`;
+}
+
+/** The 429 a caller gets while the account its request has to go to is out of quota. */
+function quotaError(platform, stop) {
+  const err = new BridgeError(quotaBlockedMessage(platform, stop), 429, 'quota_exceeded');
+  err.retryAfterSec = secondsUntil(stop.until);
+  return err;
+}
+
+function throwIfQuotaStops(platform, thread = null) {
+  const stop = quotaStop(platform, thread);
+  if (stop) throw quotaError(platform, stop);
 }
 
 /** Synthetic completeChat()-shaped result answered locally, without typing into the webchat. */
@@ -608,49 +633,62 @@ function localOut({ platform, content, toolCalls = [], finishReason = 'stop' }) 
 }
 
 /**
- * Quota-cooldown gate for the HTTP handlers: a harness answer to the quota
- * question clears the cooldown (reset) or waits (wait); while still blocked,
- * a question tool turns the refusal into a button. Returns null to continue
- * normally, { out } to reply locally, or { error } for the plain 429.
+ * Quota gate for the HTTP handlers, run before any streaming headers. A
+ * harness answer to the quota question ends the pause (reset), waits (wait) or
+ * moves the conversation to an account with quota left (switch); while the
+ * request is still stopped, a question tool turns the refusal into a question.
+ * Returns {} to continue normally, { moveAccount: true } to continue in another
+ * account, { out } to reply locally, or { error } for the plain 429.
  */
-function quotaGate({ platform, messages, tools, toolCallIdPrefix = 'call_' }) {
+function quotaGate({ platform, payload, modelId, toolCallIdPrefix = 'call_' }) {
+  const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  const tools = Array.isArray(payload.tools) ? payload.tools : [];
+  const plan = planConversation(platform, suggestionsLib.stripQuotaMessages(messages.filter(Boolean)), tools, desiredVariantFor(platform, modelId));
+  const stop = quotaStop(platform, plan.mode === 'continue' ? plan.thread : null);
   const ans = suggestionsLib.quotaAnswer(messages);
   if (ans === 'reset') {
-    quotaBlockedUntil.delete(quotaPlatformKey(platform));
+    for (const login of stop ? stop.logins : []) quotaPauses.clear(quotaPlatformKey(platform), login);
     console.log('\x1b[33m[Bridge] quota cooldown cleared from the harness\x1b[0m');
-    return null;
+    return {};
   }
   if (ans === 'wait') {
-    const until = activeQuotaBlockedUntil(platform);
-    const content = until ? `โอเค รอจนถึง ${quotaTimeLabel(until)}` : 'cooldown หมดแล้ว ส่งข้อความใหม่ได้เลย';
+    const content = stop ? `โอเค รอจนถึง ${quotaTimeLabel(stop.until, 'พรุ่งนี้')}` : 'cooldown หมดแล้ว ส่งข้อความใหม่ได้เลย';
     return { out: localOut({ platform, content, toolCalls: [], finishReason: 'stop' }) };
   }
-  const until = activeQuotaBlockedUntil(platform);
-  if (!until) return null;
-  const message = quotaBlockedMessage(platform, until);
+  if (!stop) return {};
+  if (ans === 'switch' && stop.other) {
+    console.log(`\x1b[33m[Bridge] moving the conversation from ${stop.label} to an account with quota left, as answered in the harness\x1b[0m`);
+    return { moveAccount: true };
+  }
   if (suggestionsLib.suggestionsMode() !== 'off' && suggestionsLib.findQuestionTool(tools)) {
+    const message = quotaBlockedMessage(platform, stop);
+    const args = suggestionsLib.buildQuotaQuestionArgs(message, { otherAccount: stop.other });
     const call = {
       id: newCallId(`${toolCallIdPrefix}${suggestionsLib.QUOTA_ID_TAG}`),
       type: 'function',
-      function: { name: 'question', arguments: JSON.stringify(suggestionsLib.buildQuotaQuestionArgs(message)) }
+      function: { name: 'question', arguments: JSON.stringify(args) }
     };
     return { out: localOut({ platform, content: message, toolCalls: [call], finishReason: 'tool_calls' }) };
   }
-  try {
-    throwIfQuotaBlocked(platform);
-  } catch (err) {
-    return { error: err };
-  }
-  return null;
+  return { error: quotaError(platform, stop) };
 }
 
-/** Blocked platforms for /api/status: { [platform]: { blockedUntil: ISO } }. */
+/**
+ * Accounts out of quota for /api/status, per platform:
+ * { blockedUntil, accounts: { [account]: { blockedUntil } } }. The outer
+ * blockedUntil is null while another open account can still take new work.
+ */
 function quotaStatus() {
   const out = {};
-  const now = Date.now();
-  for (const [key, until] of quotaBlockedUntil) {
-    if (until > now) out[key] = { blockedUntil: new Date(until).toISOString() };
-    else quotaBlockedUntil.delete(key);
+  const iso = (at) => new Date(at).toISOString();
+  for (const platform of quotaPauses.platforms()) {
+    const paused = quotaPauses.list(platform);
+    if (!paused.length) continue;
+    const stop = quotaStop(platform);
+    out[platform] = {
+      blockedUntil: stop ? iso(stop.until) : null,
+      accounts: Object.fromEntries(paused.map((p) => [p.label, { blockedUntil: iso(p.until) }]))
+    };
   }
   return out;
 }
@@ -684,10 +722,10 @@ function uniqueReasonStrings(values) {
  * 400 content_policy error the text path produces — immediately,
  * instead of a generic 502. A frame tagged `quota_exceeded`, or an
  * Enterprise frame whose message is the daily-quota card text (Thai or
- * English), becomes HTTP 429 quota_exceeded and starts the quota
- * cooldown (see noteQuotaExceeded).
+ * English), becomes HTTP 429 quota_exceeded and pauses the account of
+ * `tab` (see noteQuotaExceeded).
  */
-function bridgeErrorForExtensionError(data, platform) {
+function bridgeErrorForExtensionError(data, platform, tab) {
   const message = String((data && data.message) || 'The webchat reported an error.');
   const reasons = uniqueReasonStrings([
     ...(data && Array.isArray(data.answerSkippedReasons) ? data.answerSkippedReasons : []),
@@ -711,7 +749,7 @@ function bridgeErrorForExtensionError(data, platform) {
       err.answerSkippedReasons = reasons;
       err.reasons = reasons;
     }
-    return noteQuotaExceeded(platform, err);
+    return noteQuotaExceeded(platform, tab, err);
   }
   const reasonIsPolicy = reasons.some((r) => /CUSTOMER_POLICY_VIOLATION|POLICY/i.test(r));
   const textIsPolicy =
@@ -845,9 +883,13 @@ function liveTabs() {
   return [...tabsBySocket.values()].filter((t) => t.ws && t.ws.readyState === 1);
 }
 
+function ofPlatform(platform) {
+  const nameOf = (value) => routing.normalizePlatformName(value) || value;
+  return (tab) => nameOf(tab.platform) === nameOf(platform);
+}
+
 function liveTabsFor(platform) {
-  const wanted = routing.normalizePlatformName(platform) || platform;
-  return liveTabs().filter((t) => (routing.normalizePlatformName(t.platform) || t.platform) === wanted);
+  return liveTabs().filter(ofPlatform(platform));
 }
 
 function isLiveRecord(tab) {
@@ -893,23 +935,67 @@ function samePagePath(a, b) {
   return Boolean(a && b && stripUrlQuery(a) === stripUrlQuery(b));
 }
 
-/** The Gemini Enterprise app id (the `/cid/<id>` path segment) of a URL, or null. */
-function enterpriseAppId(url) {
-  const m = typeof url === 'string' ? url.match(/\/cid\/([0-9a-z-]+)/i) : null;
-  return m ? m[1].toLowerCase() : null;
+/**
+ * Lease rules that keep a request on the right account. A saved conversation
+ * opens only in the account it was started in. A new one goes to the account
+ * whose window is in front, or to another one while that is busy or out of
+ * quota.
+ */
+function leaseRules(platform, thread = null) {
+  const tabs = () => liveTabsFor(platform);
+  if (thread) {
+    return {
+      only: (tab) => accounts.tabsForThread(thread, tabs()).includes(tab),
+      // The tab already showing the conversation saves a page load.
+      prefer: (tab) => tab.currentThreadId === thread.id || samePagePath(tab.url, thread.url),
+      label: thread.id
+    };
+  }
+  const paused = (tab) => quotaPauses.until(quotaPlatformKey(platform), tab) > 0;
+  return {
+    only: (tab) => accounts.tabsForNew(tabs(), paused).includes(tab),
+    prefer: (tab) => accounts.rankForNew(tab, knownTabsFor(platform)),
+    label: 'new'
+  };
+}
+
+/** Says in the log which account a request goes to, and which ones are left out for now. */
+function logAccountInUse(platform, tab, plan) {
+  const name = accountForTab(tab, platform);
+  if (!name && !accounts.enterpriseAppId(tab.url)) return; // the page tells nothing to go by
+  const what = plan.mode === 'continue' ? `continues ${plan.thread.id}` : plan.mode === 'new' ? 'new conversation' : 'the open chat';
+  const paused = quotaPauses.list(quotaPlatformKey(platform)).map((p) => `; ${p.label} is out of quota until ${quotaTimeLabel(p.until)}`);
+  console.log(`\x1b[36m[Bridge] account: ${name || accounts.loginLabel(tab)} (${what})${paused.join('')}\x1b[0m`);
+}
+
+/** The open tabs of a platform, and those that left a moment ago, mostly to load another page. */
+function knownTabsFor(platform) {
+  pruneDetachedTabs();
+  return [...liveTabs(), ...[...detachedTabs.values()].map(({ tab }) => tab)].filter(ofPlatform(platform));
 }
 
 /**
- * True when a saved conversation lives in a Gemini Enterprise app that no
- * ready tab is signed in to (another account or a revoked app): opening
- * its URL only shows a 403 page. False when the URL has no app id or no
- * ready tab shows one yet, so nothing is dropped on too little evidence.
+ * Leases a tab that can open a saved conversation. A tab of its account that
+ * was here a moment ago or shows an error page, which the extension takes
+ * back to the chat, is waited for, and any tab after a restart of the bridge;
+ * otherwise a missing account fails at once.
  */
-function isThreadInUnreachableApp(threadUrl, tabs) {
-  const appId = enterpriseAppId(threadUrl);
-  if (!appId) return false;
-  const reachable = (tabs || []).filter((t) => t && t.ready !== false).map((t) => enterpriseAppId(t.url)).filter(Boolean);
-  return reachable.length > 0 && !reachable.includes(appId);
+function acquireTabForThread(platform, thread) {
+  const isKnown = knownTabsFor(platform).some((tab) => accounts.fit(thread, tab));
+  const missingMs = isKnown || process.uptime() < 60 ? TAB_WAIT_MS : 0;
+  return acquireTab(platform, { ...leaseRules(platform, thread), missingMs });
+}
+
+/** Leases a tab for a new conversation; a 429 when every account is out of quota. */
+async function acquireTabForNew(platform, options = {}) {
+  throwIfQuotaStops(platform);
+  try {
+    return await acquireTab(platform, { ...leaseRules(platform), ...options });
+  } catch (err) {
+    // The last account with quota may have run out while this one waited.
+    throwIfQuotaStops(platform);
+    throw err;
+  }
 }
 
 const HIDDEN_TAB_WARNING = 'target tab is hidden; keep the Gemini Enterprise tab visible (own window) for full speed';
@@ -942,16 +1028,16 @@ function getTabForPlatform(platform) {
 }
 
 /**
- * Account label for usage logs: the tab that served the request, then any tab
- * of the platform, then the per-platform env override (BRIDGE_ACCOUNT as the
- * fallback). Null when nothing is known.
+ * Account label for usage logs: the tab that served the request, then another
+ * tab of the same app (so the same login), then the per-platform env override
+ * (BRIDGE_ACCOUNT as the fallback). Null when nothing is known.
  */
 function accountForTab(tab, platform) {
-  const fromTab = tab && tab.session && tab.session.account;
-  if (fromTab) return fromTab;
-  const platformTab = getTabForPlatform(platform);
-  const fromPlatformTab = platformTab && platformTab.session && platformTab.session.account;
-  if (fromPlatformTab) return fromPlatformTab;
+  const own = accounts.accountOf(tab);
+  if (own) return own;
+  const appId = accounts.enterpriseAppId(tab && tab.url);
+  const sibling = liveTabsFor(platform).find((t) => accounts.accountOf(t) && accounts.enterpriseAppId(t.url) === appId);
+  if (sibling) return accounts.accountOf(sibling);
   const name = routing.normalizePlatformName(platform) || platform || '';
   const env = process.env;
   let override = null;
@@ -1062,6 +1148,7 @@ function upsertTab(ws, data) {
       model: null,
       url: null,
       session: { signedIn: null, account: null, url: null, reportedAt: 0 },
+      account: null,
       capabilities: [],
       version: null,
       ready: null,
@@ -1086,6 +1173,7 @@ function upsertTab(ws, data) {
   const prevPlatform = tab.platform;
   const prevModel = tab.model;
   const prevPageError = tab.pageError || null;
+  const prevAppId = accounts.enterpriseAppId(tab.url);
   tab.platform = routing.normalizePlatformName(rawPlatform) || rawPlatform;
   if (data.model) tab.model = data.model;
   if (data.url) tab.url = data.url;
@@ -1100,6 +1188,11 @@ function upsertTab(ws, data) {
       );
     }
   }
+  // A page that is loading or shows an error tells no account; the login of
+  // this Chrome tab is still the one it reported last. A chat that is ready in
+  // another app may be another login, so there the old name says nothing.
+  if (data.account) tab.account = String(data.account);
+  else if (data.ready && accounts.enterpriseAppId(tab.url) !== prevAppId) tab.account = null;
   if ('signedIn' in data) {
     tab.session = { signedIn: data.signedIn, account: data.account || null, url: data.url || tab.url, reportedAt: now };
   }
@@ -1113,11 +1206,13 @@ function upsertTab(ws, data) {
       );
     }
   }
+  const wasVisible = tab.visibilityState === 'visible';
   if (typeof data.visibilityState === 'string' && data.visibilityState) {
     tab.visibilityState = data.visibilityState;
   } else if (typeof data.visible === 'boolean') {
     tab.visibilityState = data.visible ? 'visible' : 'hidden';
   }
+  if (wasVisible && tab.visibilityState !== 'visible') tab.hiddenAt = now;
   if (data.focused === true) {
     tab.focused = true;
     tab.lastFocusedAt = now;
@@ -1161,20 +1256,24 @@ function removeTab(ws) {
   return tab;
 }
 
-// The extension's background service worker keeps this socket open so the
-// control panel can ask it to open or focus a webchat tab.
-let controllerSocket = null;
+// The extension's background service worker keeps a socket open so the control
+// panel can ask it to open or focus a webchat tab. One per browser: every
+// account runs in a browser of its own. The newest is last.
+const controllerSockets = new Set();
+const openControllers = () => [...controllerSockets].filter((ws) => ws.readyState === 1);
 
 function requestExtensionTab(platform) {
-  if (!controllerSocket || controllerSocket.readyState !== 1) return false;
-  controllerSocket.send(JSON.stringify({ type: 'OPEN_TAB', platform: platform || defaultPlatformName() }));
+  const newest = openControllers().pop();
+  if (!newest) return false;
+  newest.send(JSON.stringify({ type: 'OPEN_TAB', platform: platform || defaultPlatformName() }));
   return true;
 }
 
+/** Every browser loads the extension from the same folder, so all of them reload it. */
 function reloadExtension() {
-  if (!controllerSocket || controllerSocket.readyState !== 1) return false;
-  controllerSocket.send(JSON.stringify({ type: 'RELOAD_EXTENSION' }));
-  return true;
+  const sockets = openControllers();
+  for (const ws of sockets) ws.send(JSON.stringify({ type: 'RELOAD_EXTENSION' }));
+  return sockets.length > 0;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1207,20 +1306,30 @@ const usageRecorder = new usageLib.UsageRecorder({
   filePath: usageLib.resolveLogPath(process.env.BRIDGE_USAGE_LOG, statePath('usage.jsonl')),
   onError: (err) => console.log(`\x1b[33m[Usage] could not write the usage log, keeping totals in memory only: ${err.message}\x1b[0m`)
 });
+// A restart does not bring the quota back: pause again what the log says is out.
+for (const event of usageRecorder.openQuotaEvents()) {
+  const until = quotaPauses.pause(quotaPlatformKey(event.platform), event, event.at);
+  if (until) {
+    console.log(
+      `\x1b[33m[Bridge] ${event.platform} quota of ${accounts.loginLabel(event)} is used up; not sending there until ${quotaTimeLabel(until)}\x1b[0m`
+    );
+  }
+}
 
 /**
  * Writes a pending quota event (marked by noteQuotaExceeded) to the usage
  * log, closing the platform's current quota window, and prints the window
  * totals. Called after the triggering request's failed line is recorded so
  * the closed window includes that failure. Returns the event, or null when
- * no event is pending for the platform.
+ * no event is pending for the account of `tab`.
  */
-function flushPendingQuotaEvent(platform, account) {
+function flushPendingQuotaEvent(platform, tab) {
   const key = quotaPlatformKey(platform);
-  if (!pendingQuotaEvents.has(key)) return null;
-  pendingQuotaEvents.delete(key);
-  quotaEventReportedAt.set(key, Date.now());
-  const event = usageRecorder.recordQuotaEvent(key, undefined, account);
+  const eventKey = quotaEventKey(key, tab);
+  if (!pendingQuotaEvents.has(eventKey)) return null;
+  pendingQuotaEvents.delete(eventKey);
+  quotaEventReportedAt.set(eventKey, Date.now());
+  const event = usageRecorder.recordQuotaEvent(key, undefined, accountForTab(tab, platform), accounts.loginOf(tab).appId);
   const w = event.window;
   // Local date and time: the window can go back days.
   const since = new Date(w.since).toLocaleString('sv-SE').slice(0, 16);
@@ -1237,6 +1346,11 @@ function isQuotaError(err) {
 
 function isTabBusyError(err) {
   return Boolean(err && (err.type === 'tab_busy' || err.errorType === 'tab_busy'));
+}
+
+/** The tab's account may not open the conversation (extension 2.2.3+). */
+function isNoAccessError(err) {
+  return Boolean(err && err.errorType === 'no_access');
 }
 
 function logActivity(type, data = {}) {
@@ -1264,12 +1378,11 @@ async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
   const selection = await waitForResolvedTab({ modelId: options.modelId, platformHint: options.platform }, TAB_WAIT_MS);
   if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
   const platform = selection.platform || options.platform;
-  // Same quota cooldown as completeChat: never type into a quota-blocked tab.
-  throwIfQuotaBlocked(platform);
   // Raw prompts type into whatever chat the tab has open, so they get a
   // tab of their own like any other request; prefer one holding no
   // conversation the bridge may continue.
-  const lease = await acquireTab(platform, { prefer: (t) => !t.currentThreadId, label: 'raw prompt' });
+  const lease = await acquireTabForNew(platform, { label: 'raw prompt' });
+  logAccountInUse(platform, lease.tab, { mode: 'current' });
   try {
     const text = await sendPromptToChrome(promptText, files, { ...options, platform, tab: lease.tab, strictTab: true });
     lease.tab.currentThreadId = null;
@@ -1277,7 +1390,7 @@ async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
   } catch (err) {
     // Raw prompts have no failed usage line, but a quota failure still
     // closes/logs the platform's quota window here.
-    if (isQuotaError(err)) flushPendingQuotaEvent(platform, accountForTab(lease.tab, platform));
+    if (isQuotaError(err)) flushPendingQuotaEvent(platform, lease.tab);
     throw err;
   } finally {
     lease.release();
@@ -1738,12 +1851,43 @@ function formatPromptBreakdown(breakdown, tokenBreakdown) {
   return `[OpenAI Proxy] breakdown: ${shown.join(' | ')}`;
 }
 
+/** The Enterprise/AI Pass variant a request names (see resolveDesiredModel), or null. */
+function desiredVariantFor(platform, modelId, desiredModel) {
+  const name = routing.normalizePlatformName(platform);
+  if (name !== 'Gemini Enterprise' && name !== 'AI Pass') return null;
+  return resolveDesiredModel({ modelId, desiredModel }, modelId, platform) || null;
+}
+
+/** The webchat conversation a request goes to: a saved one, a new one, or whatever is open. */
+function planConversation(platform, messages, tools, desired) {
+  const desiredModel = desired ? desired.variant : null;
+  const mode = effectiveThreadModeForPlatform(platform);
+  if (mode === 'auto') return threadStoreFor(platform).plan(messages, tools, platform, desiredModel);
+  return { mode: mode === 'new' ? 'new' : 'current', desiredModel };
+}
+
 /**
- * One OpenAI chat request end to end: pick the webchat conversation, send the
- * full transcript or only the new part, read tool calls back, and ask the
- * webchat to fix tool calls the harness could not use.
+ * One chat request end to end. A new conversation is not tied to an account
+ * yet, so when the one it was sent to turns out to be out of quota it goes to
+ * the next; every round pauses one more account, so this ends.
  */
 async function completeChat(payload, options = {}) {
+  for (;;) {
+    try {
+      return await completeChatOnce(payload, options);
+    } catch (err) {
+      if (!err || !err.tryNextAccount) throw err;
+      console.log('\x1b[33m[Bridge] sending the new conversation to an account with quota left\x1b[0m');
+    }
+  }
+}
+
+/**
+ * One attempt: pick the webchat conversation, send the full transcript or only
+ * the new part, read tool calls back, and ask the webchat to fix tool calls
+ * the harness could not use.
+ */
+async function completeChatOnce(payload, options = {}) {
   // Route first, then queue on that platform: an id naming a platform with no
   // tab is a 503 here, never a silent trip to whichever tab answered last.
   // Callers without a model (the CLI agent loop) land on the default platform.
@@ -1751,9 +1895,6 @@ async function completeChat(payload, options = {}) {
   const selection = await waitForResolvedTab({ modelId, platformHint: options.platform }, TAB_WAIT_MS);
   if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
   const platform = selection.platform;
-  // Quota cooldown: fail fast with 429 before planning, leasing a tab or
-  // typing anything into the page (the daily quota cannot succeed yet).
-  throwIfQuotaBlocked(platform);
   const toolStyle = toolStyleForPlatform(platform, options.toolStyle !== undefined ? options.toolStyle : options.style);
   const store = threadStoreFor(platform);
   // Enterprise/AI Pass variant named by the model id (or an explicit
@@ -1761,13 +1902,7 @@ async function completeChat(payload, options = {}) {
   // extension, which selects that model in the tab before injecting the
   // prompt. Plain gemini-enterprise / aipass-web has no variant and
   // changes nothing.
-  const resolvedDesiredRaw = resolveDesiredModel({ modelId, desiredModel: options.desiredModel }, modelId, platform);
-  const resolvedDesired =
-    resolvedDesiredRaw &&
-    (routing.normalizePlatformName(platform) === 'Gemini Enterprise' ||
-      routing.normalizePlatformName(platform) === 'AI Pass')
-      ? resolvedDesiredRaw
-      : null;
+  const resolvedDesired = desiredVariantFor(platform, modelId, options.desiredModel);
   const desiredModel = resolvedDesired ? resolvedDesired.variant : null;
 
   // One tab is leased for the whole request (main prompt and fix prompts);
@@ -1783,6 +1918,8 @@ async function completeChat(payload, options = {}) {
   // Policy blocks of this request: one entry per blocked attempt, with
   // whatever reply text the extension saw before the block.
   const policyBlocks = [];
+  // The saved conversation this request belongs to, also after it moved to a new one.
+  let savedThread = null;
   let logPlanMode = null;
   let logPlatform = platform;
   let logServedModel = null;
@@ -1817,10 +1954,7 @@ async function completeChat(payload, options = {}) {
     const mode = effectiveThreadModeForPlatform(platform);
     let plan;
     for (;;) {
-      plan =
-        mode === 'auto'
-          ? store.plan(messages, offeredTools, platform, desiredModel)
-          : { mode: mode === 'new' ? 'new' : 'current', desiredModel };
+      plan = planConversation(platform, messages, offeredTools, resolvedDesired);
       // Another request is writing into this conversation: wait for it to
       // record its reply, then plan again against the new state.
       if (plan.mode === 'continue' && threadLocks.isLocked(plan.thread.id)) {
@@ -1838,6 +1972,13 @@ async function completeChat(payload, options = {}) {
     // not accepted yet. Null (every one) when no conversation is continued.
     const unacceptedIds = plan.mode === 'continue' ? new Set(withhold.toolResultIds(plan.newMessages)) : null;
     const asNewThread = (p) => ({ mode: 'new', platform: p.platform, desiredModel: p.desiredModel, keys: p.keys });
+    savedThread = plan.mode === 'continue' ? plan.thread : null;
+    // The harness answered that this conversation goes on in another account.
+    if (options.moveAccount && savedThread) plan = asNewThread(plan);
+    // Out of quota: fail with 429 before leasing a tab or typing anything, and
+    // again after a wait for a tab, because the quota may have run out meanwhile.
+    const stopWhenOutOfQuota = () => throwIfQuotaStops(platform, plan.mode === 'continue' ? plan.thread : null);
+    stopWhenOutOfQuota();
     if (plan.mode === 'continue') {
       releaseThread = threadLocks.take(plan.thread.id);
       // A conversation with no known URL can only be continued in the tab
@@ -1858,28 +1999,24 @@ async function completeChat(payload, options = {}) {
         }
       }
     }
-    // A conversation saved in an Enterprise app this account can no longer
-    // open (signed in to another app, or access revoked) would only land on
-    // a 403 page: start over in a new thread with the full transcript.
-    if (!lease && plan.mode === 'continue' && plan.thread.url && isThreadInUnreachableApp(plan.thread.url, liveTabsFor(platform))) {
-      console.log(
-        `\x1b[33m[Bridge] ${plan.thread.id} is in Gemini Enterprise app ${enterpriseAppId(plan.thread.url)}, which no open tab can reach; starting a new thread\x1b[0m`
-      );
-      plan = asNewThread(plan);
-      if (releaseThread) {
+    if (!lease && plan.mode === 'continue') {
+      try {
+        lease = await acquireTabForThread(platform, plan.thread);
+      } catch (err) {
+        if (err.status !== 503 || !liveTabsFor(platform).length) throw err;
+        // Its account is not open any more (signed in to another one, browser
+        // closed). Any other account only gets a "no permission" page.
+        console.log(
+          `\x1b[33m[Bridge] ${plan.thread.id} belongs to ${accounts.loginLabel(plan.thread)}, which no open tab can reach; starting a new thread\x1b[0m`
+        );
+        plan = asNewThread(plan);
         releaseThread();
         releaseThread = null;
       }
     }
-    if (!lease) {
-      const held = plan.mode === 'continue' ? plan.thread : null;
-      lease = await acquireTab(platform, {
-        // The tab already showing the conversation saves a page load; a new
-        // conversation prefers a tab that holds none worth keeping.
-        prefer: held ? (t) => t.currentThreadId === held.id || samePagePath(t.url, held.url) : (t) => !t.currentThreadId,
-        label: held ? held.id : plan.mode
-      });
-    }
+    if (!lease) lease = await acquireTabForNew(platform, { label: plan.mode });
+    stopWhenOutOfQuota();
+    logAccountInUse(platform, lease.tab, plan);
 
     // The full transcript is also what the harness pays for, so usage is estimated from it.
     // Secret redaction inside the prompt builder reports its count through
@@ -2051,8 +2188,9 @@ async function completeChat(payload, options = {}) {
         throwIfPolicyRefusal(r.text, r.platform || platform);
         return r;
       } catch (err) {
-        if (!isTabBusyError(err)) mainSuggestions = false;
-        if (!isTabBusyError(err) && !typedPrompts.includes(promptText)) typedPrompts.push(promptText);
+        const typed = !isTabBusyError(err) && !isNoAccessError(err);
+        if (typed) mainSuggestions = false;
+        if (typed && !typedPrompts.includes(promptText)) typedPrompts.push(promptText);
         if (err && err.type === 'content_policy') {
           err.elapsedMs =
             Number.isFinite(err.elapsedMs) && err.elapsedMs >= 0 ? err.elapsedMs : Date.now() - startedAt;
@@ -2258,10 +2396,11 @@ async function completeChat(payload, options = {}) {
     // e.g. a prompt from before a restart). That is not a failed request
     // while time remains: cool the tab down, release it, and wait for a tab
     // to free up — the same tab only in 'current' mode, where the
-    // conversation lives in whatever chat is open; any tab in 'continue'
-    // (the prompt carries the conversation URL) and 'new' modes.
+    // conversation lives in whatever chat is open; any tab of its account in
+    // 'continue' (the prompt carries the conversation URL), any tab a new
+    // conversation may use in 'new'.
     let busyTab = null;
-    result = await sendWithBusyWait({
+    const sendOrWait = () => sendWithBusyWait({
       send: sendMain,
       waitMs: BUSY_WAIT_MS,
       markBusy: () => {
@@ -2280,8 +2419,9 @@ async function completeChat(payload, options = {}) {
           platform,
           thread.mode === 'current'
             ? { only: (t) => t === busyTab, label: 'busy-wait', missingMs }
-            : { label: 'busy-wait', missingMs }
+            : { ...leaseRules(platform, plan.mode === 'continue' ? plan.thread : null), label: 'busy-wait', missingMs }
         );
+        stopWhenOutOfQuota();
         return lease;
       },
       log: (info) => {
@@ -2294,6 +2434,22 @@ async function completeChat(payload, options = {}) {
         }
       }
     });
+    try {
+      result = await sendOrWait();
+    } catch (err) {
+      if (!isNoAccessError(err) || plan.mode !== 'continue') throw err;
+      console.log(
+        `\x1b[33m[Bridge] ${accounts.loginLabel(lease.tab)} may not open ${plan.thread.id}; starting a new thread\x1b[0m`
+      );
+      // Not a tab to use again until its page reports something else.
+      lease.tab.pageError = 'no_access';
+      lease.release();
+      lease = null;
+      switchToNewThread(activeMessages);
+      lease = await acquireTabForNew(platform);
+      logAccountInUse(platform, lease.tab, plan);
+      result = await sendOrWait();
+    }
     // Hidden values are remembered in memory only, but the webchat thread
     // outlives a bridge restart. Rebuilding the transcript hides the same
     // values behind the same tokens again, so a token never ends up in a file.
@@ -2412,6 +2568,7 @@ async function completeChat(payload, options = {}) {
     if (threadRecorded) {
       recordedThread = store.record(plan, {
         url: result.url,
+        account: accounts.accountOf(lease.tab),
         platform,
         desiredModel,
         transcriptChars: fullChars,
@@ -2434,7 +2591,7 @@ async function completeChat(payload, options = {}) {
       fixPrompts,
       replies
     });
-    const servedModel = result.model || (getTabForPlatform(platform) || {}).model || null;
+    const servedModel = result.model || lease.tab.model || null;
     const logAccount = accountForTab(lease && lease.tab, result.platform || platform);
     usageRecorder.record({
       source: options.source || 'unknown',
@@ -2458,7 +2615,7 @@ async function completeChat(payload, options = {}) {
       style: toolStyle,
       desiredModel,
       desiredModelLabel: resolvedDesired ? resolvedDesired.label : null,
-      model: result.model || (getTabForPlatform(platform) || {}).model || null,
+      model: servedModel,
       content,
       toolCalls,
       finishReason: toolCalls.length ? 'tool_calls' : 'stop',
@@ -2509,7 +2666,11 @@ async function completeChat(payload, options = {}) {
     }
     // A quota failure closes the platform's quota window in the usage log;
     // flush after the failed line above so the window includes it.
-    if (isQuotaError(err)) flushPendingQuotaEvent(platform, logAccount);
+    if (isQuotaError(err) && lease) {
+      flushPendingQuotaEvent(platform, lease.tab);
+      const paused = quotaPauses.until(quotaPlatformKey(platform), lease.tab) > 0;
+      if (paused && !savedThread && !quotaStop(platform)) err.tryNextAccount = true;
+    }
     throw err;
   } finally {
     if (lease) lease.release();
@@ -2668,26 +2829,20 @@ async function handleChatCompletions(req, res) {
     sendJsonError(res, 503, selection.explicit ? routing.missingTabMessage(selection.platform) : notConnectedError().message);
     return;
   }
-  // Quota cooldown, checked before any streaming headers so even a
-  // streaming request gets a real HTTP 429 (like the 503 above) instead
-  // of a 200 SSE stream carrying the error. A harness answer to the quota
-  // question (reset/wait) is handled locally; while blocked, a question
-  // tool turns the refusal into a button instead of a 429.
-  let quotaOut = null;
-  {
-    const gate = quotaGate({
-      platform: selection.platform,
-      messages: Array.isArray(payload.messages) ? payload.messages : [],
-      tools: payload.tools,
-      toolCallIdPrefix: 'call_'
-    });
-    if (gate && gate.error) {
-      const err = gate.error;
-      logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
-      sendJsonError(res, err.status || 429, err.message, err.type, err);
-      return;
-    }
-    if (gate && gate.out) quotaOut = gate.out;
+  // Quota, checked before any streaming headers so even a streaming
+  // request gets a real HTTP 429 (like the 503 above) instead of a 200 SSE
+  // stream carrying the error; see quotaGate.
+  const gate = quotaGate({
+    platform: selection.platform,
+    payload,
+    modelId: payload.model,
+    toolCallIdPrefix: 'call_'
+  });
+  if (gate.error) {
+    const err = gate.error;
+    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+    sendJsonError(res, err.status || 429, err.message, err.type, err);
+    return;
   }
 
   console.log(
@@ -2711,7 +2866,14 @@ async function handleChatCompletions(req, res) {
   let out;
   let policyBlocked = false;
   try {
-    out = quotaOut || (await completeChat(payload, { platform: selection.platform, toolStyle: toolStyleForPlatform(selection.platform), source: 'openai' }));
+    out =
+      gate.out ||
+      (await completeChat(payload, {
+        platform: selection.platform,
+        toolStyle: toolStyleForPlatform(selection.platform),
+        moveAccount: gate.moveAccount,
+        source: 'openai'
+      }));
   } catch (err) {
     if (err.type === 'content_policy' && redactModule.policyBlockMode() === 'reply') {
       logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
@@ -2929,22 +3091,18 @@ async function handleAnthropicMessages(req, res) {
     );
     return;
   }
-  // Quota cooldown, before any streaming headers (see handleChatCompletions).
-  let quotaOut = null;
-  {
-    const gate = quotaGate({
-      platform: selection.platform,
-      messages: Array.isArray(openAI.messages) ? openAI.messages : [],
-      tools: openAI.tools,
-      toolCallIdPrefix: 'toolu_'
-    });
-    if (gate && gate.error) {
-      const err = gate.error;
-      logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
-      sendAnthropicError(res, err.status || 429, 'rate_limit_error', err.message, err.retryAfterSec);
-      return;
-    }
-    if (gate && gate.out) quotaOut = gate.out;
+  // Quota, before any streaming headers (see handleChatCompletions).
+  const gate = quotaGate({
+    platform: selection.platform,
+    payload: openAI,
+    modelId: requestedModel,
+    toolCallIdPrefix: 'toolu_'
+  });
+  if (gate.error) {
+    const err = gate.error;
+    logActivity('error', { source: requestedModel, platform: selection.platform, message: err.message });
+    sendAnthropicError(res, err.status || 429, 'rate_limit_error', err.message, err.retryAfterSec);
+    return;
   }
 
   console.log(
@@ -2980,12 +3138,13 @@ async function handleAnthropicMessages(req, res) {
   let policyBlocked = false;
   try {
     out =
-      quotaOut ||
+      gate.out ||
       (await completeChat(openAI, {
         platform: selection.platform,
         modelId: requestedModel,
         toolStyle: toolStyleForPlatform(selection.platform),
         toolCallIdPrefix: 'toolu_',
+        moveAccount: gate.moveAccount,
         source: 'anthropic'
       }));
   } catch (err) {
@@ -3086,7 +3245,7 @@ function start() {
           pageError: tab.pageError || null,
           url: stripUrlQuery(tab.url),
           ready: tab.ready,
-          session: { signedIn: tab.session.signedIn, account: tab.session.account },
+          session: { signedIn: tab.session.signedIn, account: accounts.accountOf(tab) },
           capabilities: tab.capabilities,
           version: tab.version,
           focused: tab.focused,
@@ -3125,12 +3284,12 @@ function start() {
         session: defaultTab
           ? {
               signedIn: defaultTab.session.signedIn,
-              account: defaultTab.session.account,
+              account: accounts.accountOf(defaultTab),
               url: stripUrlQuery(defaultTab.session.url || defaultTab.url),
               reportedAt: defaultTab.session.reportedAt
             }
           : { signedIn: null, account: null, url: null, reportedAt: 0 },
-        extensionBackground: !!(controllerSocket && controllerSocket.readyState === 1)
+        extensionBackground: openControllers().length > 0
       };
     },
     getActivity: () => ACTIVITY_LOG.slice(0, 50),
@@ -3371,11 +3530,11 @@ function start() {
           if (!matched) console.log(`\x1b[90m[Bridge] Ignored a stale webchat response (${data.id || 'no id'})\x1b[0m`);
         } else if (data.type === 'ERROR') {
           console.error(`\x1b[31m[Extension Error]\x1b[0m ${data.message}`);
-          settlePending(data.id, (p) => p.reject(bridgeErrorForExtensionError(data, p.platform)), ws);
+          settlePending(data.id, (p) => p.reject(bridgeErrorForExtensionError(data, p.platform, tabsBySocket.get(ws))), ws);
         } else if (data.type === 'EXTENSION_BG') {
-          controllerSocket = ws;
+          controllerSockets.add(ws);
           ws.send(JSON.stringify({ type: 'BG_ACK', port: WS_PORT }));
-        } else if ((data.type === 'PROMPT' || data.messages) && !tabsBySocket.has(ws) && ws !== controllerSocket) {
+        } else if ((data.type === 'PROMPT' || data.messages) && !tabsBySocket.has(ws) && !controllerSockets.has(ws)) {
           // Client calling via WebSocket directly (e.g. ws://localhost:8765)
           const wsStarted = Date.now();
           try {
@@ -3426,7 +3585,7 @@ function start() {
     });
 
     ws.on('close', () => {
-      if (ws === controllerSocket) controllerSocket = null;
+      controllerSockets.delete(ws);
       // Only this socket's tab goes away. In-flight prompts stay registered:
       // if the page navigated (thread switch), the reopened tab answers on a
       // new socket with the same prompt id; otherwise they time out.

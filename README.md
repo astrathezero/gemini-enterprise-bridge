@@ -119,7 +119,12 @@ Using a normal, visible Chrome tab is the recommended setup: it uses your genuin
 
 #### Multiple logins (`--profile`)
 
-Each profile keeps its own cookies and login in `~/.config/gemini-bridge-profile-<name>`, separate from the default profile. Run `./launch-headless.sh --login --profile work2 https://aipass.go.th` once per extra account, then launch each account with `./launch-headless.sh --app --profile work2 <urls>` or `npm run app:enterprise -- --profile work2`. The login is saved in the profile folder and reused on later `--app` or headless launches with the same profile name, so sign in once and close the login window normally (do not press Ctrl+C) so the session is saved. All profiles connect to the same bridge on port 8765; switch accounts by bringing the desired Chrome window to the front, because routing prefers the focused visible tab.
+Each profile keeps its own cookies and login in `~/.config/gemini-bridge-profile-<name>`, separate from the default profile. Run `./launch-headless.sh --login --profile work2 https://aipass.go.th` once per extra account, then launch each account with `./launch-headless.sh --app --profile work2 <urls>` or `npm run app:enterprise -- --profile work2`. The login is saved in the profile folder and reused on later `--app` or headless launches with the same profile name, so sign in once, turn on **Developer mode** in `chrome://extensions` (without it Chrome turns the extension off the next time it is reloaded), and close the login window normally (do not press Ctrl+C) so the session is saved. All profiles connect to the same bridge on port 8765 and can be used at the same time:
+
+- **A new conversation** goes to the account whose window is in front. While all tabs of that account are busy or loading a page, or its quota is used up, it goes to the other account.
+- **A running conversation** stays in the account it was started in, whichever window is in front, because no other account may open it. While its only tab is loading or shows an error page, the bridge waits for it (`BRIDGE_TAB_WAIT_MS`, 10 seconds). When that account has no open tab, the bridge starts a new conversation in another account with the full transcript.
+- **Daily quota** counts per account, for all models together. After a quota message the bridge sends nothing to that account until the quota is back, at [midnight Pacific time](https://docs.cloud.google.com/gemini/enterprise/docs/quotas-and-overages), also after a restart. A new conversation moves on to the other account by itself. A running one is never moved without asking: a harness with a `question` tool is asked whether to move it, retry or wait, and any other gets HTTP 429 naming the account and the time.
+- **Which account was used** is in the bridge log before every prompt (`[Bridge] account: … (continues thread-3)`), and per tab in `/api/status`, which also lists the accounts that are out of quota under `quota`.
 
 ### 3. Start the Bridge Server
 ```bash
@@ -318,9 +323,9 @@ Webchats have no native function-calling API, so Gemini Bridge translates tool l
 - **`new`:** Opens a fresh webchat conversation for every request.
 - **`current`:** Sends everything into whichever chat is currently open.
 - **Persistent thread store:** Thread mappings are saved to `threads.json` in the [state folder](#state-folder) (`BRIDGE_THREADS_FILE`, `0`/empty disables) and restored after a bridge restart or service relaunch, so continuations still send only the delta instead of resending the full transcript.
-- **Unreachable Enterprise app fallback:** If a saved thread's URL points to a Gemini Enterprise `/cid/` app that no ready tab is signed in to (another account, or a revoked app — opening it would only show a 403 page), the bridge drops the continuation automatically and starts a fresh thread with the full transcript.
+- **One account per thread (`lib/accounts.js`):** A saved thread is continued only by a tab of the account it was started in; another account would only get a "caller does not have permission" page. When no open tab has that account (signed out, browser closed, or a revoked app), or its tab does not get past an error page in time, the bridge starts a fresh thread with the full transcript. See [Multiple logins](#multiple-logins---profile).
 - **Orphaned-prompt recovery:** If the tab answering a prompt is closed or its page reloads (extension reload, navigation), the prompt fails fast with a retryable HTTP 503 instead of holding its tab and thread lock until the full timeout. The grace period is `BRIDGE_ORPHAN_GRACE_MS` (default `20000` ms), extended to `90000` ms while the tab is navigating for a thread switch, after which a reattached page resumes the same prompt.
-- **Busy-tab waiting (`lib/busywait.js`):** A `tab_busy` refusal happens before anything is typed, so the request waits for a tab to free up — the same tab only in `current` mode, any tab otherwise — for up to `BRIDGE_BUSY_WAIT_MS` (default `180000` ms; `0` fails fast as before) instead of erroring immediately.
+- **Busy-tab waiting (`lib/busywait.js`):** A `tab_busy` refusal happens before anything is typed, so the request waits for a tab to free up — the same tab only in `current` mode, any tab of the same account for a saved thread, any tab otherwise — for up to `BRIDGE_BUSY_WAIT_MS` (default `180000` ms; `0` fails fast as before) instead of erroring immediately.
 
 ### Secret Redaction & Policy Blocks (`lib/redact.js`)
 Before any prompt reaches a webchat, the bridge redacts secrets inside tool results and attached text files, replacing each value with its own token, such as `[REDACTED_1a2b3c4d]`, while preserving keys and structure. The bridge keeps the values in memory and puts them back in the reply (`lib/pii.js`), after its tool calls are parsed: a file the model writes back is the same file byte for byte, and a command runs with the real password. What is redacted:
@@ -367,7 +372,7 @@ Served on the same port as the API at **`http://localhost:8765/`** (installable 
 - **Real Chrome session, zero cookie copying:** `content.js` runs inside your signed-in Chrome profile and reports only `signedIn` plus a masked account label. Cookies and tokens are never read or stored by the server.
 - **Toolbar badge (`background.js`):** Polls `/api/status` every 60 s via `chrome.alarms` and displays **`ON`** (bridge live), **`IDLE`** (server up, no tab), or **`OFF`** (server down). Clicking the icon opens the Control Panel.
 - **Optional auto-reopen:** In `chrome://extensions` → **service worker** console, run `chrome.storage.local.set({ autoReopen: true, platform: 'Gemini' })`.
-- **Automatic error / sign-in recovery + idle refresh:** The content script reports `pageError` (`http_error` / `sign_in_confirmation`, detected only when no chat input is present) and the background worker navigates the tab back to a clean webchat URL (the last healthy URL, or the stored Enterprise `/home/cid/...` home URL) when the title/page shows e.g. `Error 405` or a sign-in confirmation, or when a tracked auth tab (`accounts.google.com`, `auth.cloud.google`, `aipass.go.th`, `login.microsoftonline.com`, `auth0.com`) persists. Busy tabs, tabs with a usable input box (normal login/chat forms), and unsent user input are never interrupted; per-tab recovery uses a 60 s cooldown with exponential backoff (up to 8×). Idle, healthy, connected tabs with no unsent input are reloaded after `idleRefreshMinutes` (default `30`; `idleRefreshMs` overrides, `0` disables), at most one per 60 s. Settings live in `chrome.storage.local`: `autoRefreshOnError` (default `true`, set `false` to disable error recovery), `idleRefreshMinutes`, and `idleRefreshMs`. Per-tab health (`tabHealthState`: platform + last good URL) is kept in storage and pruned when a tab closes.
+- **Automatic error / sign-in recovery + idle refresh:** The content script reports `pageError` (`http_error` / `sign_in_confirmation` / `no_access`, detected only when no chat input is present) and the background worker navigates the tab back to a clean webchat URL (the last healthy URL, or the stored Enterprise `/home/cid/...` home URL) when the title/page shows e.g. `Error 405` or a sign-in confirmation, or when a tracked auth tab (`accounts.google.com`, `auth.cloud.google`, `aipass.go.th`, `login.microsoftonline.com`, `auth0.com`) persists. A `no_access` tab shows a page of another account; it goes back to the home page this browser last opened successfully. Busy tabs, tabs with a usable input box (normal login/chat forms), and unsent user input are never interrupted; per-tab recovery uses a 60 s cooldown with exponential backoff (up to 8×). Idle, healthy, connected tabs with no unsent input are reloaded after `idleRefreshMinutes` (default `30`; `idleRefreshMs` overrides, `0` disables), at most one per 60 s. Settings live in `chrome.storage.local`: `autoRefreshOnError` (default `true`, set `false` to disable error recovery), `idleRefreshMinutes`, and `idleRefreshMs`. Per-tab health (`tabHealthState`: platform + last good URL) is kept in storage and pruned when a tab closes.
 - **Regenerate icons:** `npm run icons`
 
 **Control Panel JSON/SSE routes:**
@@ -816,6 +821,8 @@ paseo run --mode build --provider opencode/opencode-go/deepseek-v4.1-flash --wai
 #### Troubleshooting Paseo Integration
 | Symptom | Cause & Fix |
 | --- | --- |
+| Page shows `"WidgetService.LookupWidgetConfig" error: The caller does not have permission` | The tab opened a page of another account. The bridge no longer sends conversations there, and the extension takes such a tab back to its own home page. If it stays, open that account's `/home/cid/...` URL in the tab. |
+| No tab connects after the extension was reloaded | In that browser, open `chrome://extensions`. If the extension is off, turn on **Developer mode**; Chrome then turns the extension on again. If it is on, open **Details** and set **Site access** to "On all sites", then reload the Gemini page. |
 | `HTTP 503: no Gemini Enterprise tab connected` | Bridge is running, but no matching Chrome tab is attached. Open the target webchat URL and reload the extension in `chrome://extensions/`. |
 | Paseo does not list `gemini-bridge/*` models | Check `~/.config/opencode/opencode.json` for JSON syntax errors (`node -e "JSON.parse(require('fs').readFileSync(process.env.HOME+'/.config/opencode/opencode.json','utf8'))"`) and confirm Paseo's `opencode` provider is available. |
 | Agent responds without calling tools | Ensure `"tool_call": true` is set on every model entry in `opencode.json`. |
@@ -938,7 +945,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_POLICY_RETRY_MIN_MS` | `10000` | How long after sending a block must arrive to count as a reply block (faster blocks are the prompt itself and are not retried) |
 | `BRIDGE_THREADS_FILE` | `threads.json` in the state folder | Saved conversation threads restored after a restart, so continuations send only the delta (`0` disables) |
 | `BRIDGE_BUSY_WAIT_MS` | `180000` | How long a request waits for a busy tab (`tab_busy`) to free up before failing (`0` fails fast) |
-| `BRIDGE_QUOTA_COOLDOWN_MS` | `1800000` | After a Gemini Enterprise daily-quota error (HTTP 429 `quota_exceeded`), refuse new requests for this many ms without typing into the page (`0` = off) |
+| `BRIDGE_QUOTA_COOLDOWN_MS` | until the daily reset | After a Gemini Enterprise daily-quota error (HTTP 429 `quota_exceeded`), send nothing to that account for this many ms (`0` = keep sending). By default the pause ends when the quota resets, at midnight Pacific time |
 | `BRIDGE_SUGGESTIONS` | `question` | Gemini Enterprise follow-up chips after an answer: `question` (default, a `question` tool call when the harness offers one), `text` (plain list appended to the reply), or `off` |
 | `BRIDGE_SUGGESTIONS_WAIT_MS` | `2500` | How long to wait for the follow-up chips to render after an answer (clamped to `0`–`10000` ms) |
 | `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
@@ -998,7 +1005,7 @@ Webchats report no token counts, so every number is an estimate (`chars / 4`). E
 | `output_tokens` | Reply tokens, tool-call fix replies included |
 | `sent_tokens` | What actually went to the webchat, fix prompts included |
 
-The three input fields add up to the full transcript. Responses carry them in the API's own shape: Anthropic `usage` (also in the streaming `message_delta`), and OpenAI `usage.prompt_tokens_details.cached_tokens`. Every request is appended to `BRIDGE_USAGE_LOG`; in Docker it lands in `deploy/bridge-data/usage.jsonl`. Failed requests and quota events are logged too, and `npm run usage` summarises them by day and by quota window.
+The three input fields add up to the full transcript. Responses carry them in the API's own shape: Anthropic `usage` (also in the streaming `message_delta`), and OpenAI `usage.prompt_tokens_details.cached_tokens`. Every request is appended to `BRIDGE_USAGE_LOG`; in Docker it lands in `deploy/bridge-data/usage.jsonl`. Failed requests and quota events are logged too, and `npm run usage` summarises them by day and by quota window (one per account).
 
 **Prompt composition breakdown.** Each logged request also records where its prompt characters went, converted to token estimates (`system_tokens`, `tools_tokens`, `tool_results_tokens`, `conversation_tokens`, `framing_tokens` — framing absorbs headers/separators and masking length changes). `GET /v1/usage` exposes the running totals as a `breakdown` object per total/platform/model, and `npm run usage` (from `scripts/usage-report.js`) reports average composition split into full vs delta turns per platform/model:
 
@@ -1026,13 +1033,15 @@ npm run usage -- --file /path/to/usage.jsonl --json      # explicit log file, ma
 ```text
 ├── cli.js                    # HTTP/WebSocket server, OpenAI & Anthropic proxy, interactive CLI
 ├── tools.js                  # Local CLI tool runner (run_command, read_file, write_file)
-├── lib/                      # 16 modules:
+├── lib/                      # 18 modules:
+│   ├── accounts.js           # Which account a tab is signed in to; which tabs may take a request
 │   ├── anthropic.js          # Anthropic Messages API translator & SSE serializer
 │   ├── blocked.js            # Blocked-prompt audit store (blocked/ in the state folder, mode 0600, newest 200)
 │   ├── busywait.js           # Busy-tab waiting policy (BRIDGE_BUSY_WAIT_MS)
 │   ├── compact.js            # Oversized-transcript compaction (PROMPT_TOO_LARGE recovery)
 │   ├── pii.js                # Masks personal data (Thai IDs/accounts, Luhn cards, e-mails, phones, US SSNs); store that puts every hidden value back
 │   ├── prompt.js             # Prompt builder (script & protocol styles, delta prompts, composition breakdown)
+│   ├── quota.js              # Accounts out of daily quota, and until when
 │   ├── redact.js             # Secret redaction engine & Enterprise policy-block detection/recovery
 │   ├── relay.js              # Paseo planner–coder relay logic (npm run relay)
 │   ├── routing.js            # Multi-tab router & Gemini Enterprise variant parser
@@ -1049,7 +1058,7 @@ npm run usage -- --file /path/to/usage.jsonl --json      # explicit log file, ma
 ├── scripts/                  # relay.js, usage-report.js (npm run usage), make-pwa-icons.js, ask_hydrogen.py
 │   ├── usage-report.js       # Usage report by day/quota window/composition (--days, --platform, --by-source, --file, --json)
 │   └── service/              # Background service: launch.js, macos/ (launchd), windows/ (Scheduled Task)
-├── test/                     # About 500 unit & integration tests (node:test)
+├── test/                     # About 560 unit & integration tests (node:test)
 ├── phone-bridge/             # Optional Android Termux / ADB offload scripts
 ├── skills/hydrogen/          # Google Antigravity /hydrogen skill
 └── examples/                 # Antigravity SDK integration example

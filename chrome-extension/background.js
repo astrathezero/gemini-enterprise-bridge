@@ -730,7 +730,17 @@ async function recoverErrorAndConfirmTabs(status) {
         !cleanCurrent
     );
     let targetUrl = null;
-    if (effectiveAuthCandidate || isAuthRedirectUrl(tab.url) || isBareEnterpriseRoot) {
+    const isNoAccess = ping.pageError === 'no_access' || (serverTab && serverTab.pageError === 'no_access');
+    if (isNoAccess) {
+      // This account cannot open the current page, so reloading/navigating to
+      // the same /cid/<id> would only fail again. Go to a remembered home of
+      // a different app id, or leave the tab alone without counting it.
+      const cidOf = (u) => (String(u || '').match(/\/cid\/([^/?#]+)/) || [])[1] || null;
+      const currentCid = cidOf(tab.url) || cidOf(ping.url);
+      targetUrl =
+        [enterpriseHome, entry.lastGoodUrl].find((u) => u && cidOf(u) && cidOf(u) !== currentCid) || null;
+      if (!targetUrl) continue;
+    } else if (effectiveAuthCandidate || isAuthRedirectUrl(tab.url) || isBareEnterpriseRoot) {
       if (platform) targetUrl = await resolveWebchatUrl(platform);
       else targetUrl = entry.lastGoodUrl || null;
     } else if (consecutive > 0) {
@@ -1223,15 +1233,12 @@ if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addList
   });
 }
 
-// Supplementary: also remember the home URL when an Enterprise tab navigates
-// there, in case the content-script report races a sleeping worker.
+// Do not remember the Enterprise home URL from the address alone: it does
+// not show this account may open it. Only the content script reports a home
+// page it could actually open (chat input present).
 if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === 'function') {
   chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     const rawUrl = (changeInfo && changeInfo.url) || (tab && tab.url);
-    const url = enterpriseHomeUrlFrom(rawUrl);
-    if (url) {
-      Promise.resolve(chrome.storage.local.set({ [ENTERPRISE_HOME_KEY]: url })).catch(() => {});
-    }
     if (tab && tab.id && tab.autoDiscardable !== false && rawUrl) {
       let hostname = '';
       try {

@@ -298,6 +298,7 @@ if [ "$MODE" == "login" ]; then
   echo "Log into your account (Google Gemini, Gemini Enterprise, ChatGPT, or Claude)."
   echo "For Gemini Enterprise via aipass.go.th, log in on AI Pass, then open Gemini Enterprise after signing in so the session and workspace URL are saved."
   echo "Once logged in, your session is saved to $PROFILE_DIR."
+  echo "In the same window, open chrome://extensions once and turn on Developer mode; without it Chrome turns the extension off when it is reloaded."
   echo "Close the window when done, then run './launch-headless.sh --app${PROFILE_ARG} ${TARGET_URLS[*]}' (or without --app for headless)."
   echo ""
 
