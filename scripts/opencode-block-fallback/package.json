@@ -1,0 +1,8 @@
+{
+  "name": "opencode-block-fallback",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  }
+}
