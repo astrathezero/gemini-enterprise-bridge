@@ -1144,6 +1144,11 @@ if (cmd === 'run') {
       { type: 'user_message', text: 'implement it' },
       { type: 'assistant_message', text: 'Gemini Enterprise daily quota reached; not sending until 21:43' }
     ];
+  } else if (id === 'coder-1' && process.env.FAKE_PASEO_CODER_STATUS === state.coderRuns + ':error') {
+    items = [
+      { type: 'user_message', text: 'implement it' },
+      { type: 'assistant_message', text: 'System Error: Free usage limit reached for this opencode pool' }
+    ];
   } else if (id === 'coder-1') {
     items = [
       { type: 'user_message', text: 'implement it' },
@@ -2475,7 +2480,7 @@ test('integration: a coder that waits for an answer is stopped, its quota text c
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const hydrogen = 'opencode/gemini-bridge/gemini-enterprise-hydrogen';
   const r = await runRelay({
-    args: ['Create implemented.txt', '--code-only', '--coder', hydrogen, '--cwd', dir],
+    args: ['Create implemented.txt', '--code-only', '--coder', hydrogen, '--cwd', dir, '--bridge', 'http://127.0.0.1:1'],
     cwd: dir, fakeBin, callsFile, stateFile,
     env: { RELAY_NOW_ISO: '2026-12-21T00:30:00Z', FAKE_PASEO_CODER_STATUS: '1:permission' }
   });
@@ -2518,6 +2523,33 @@ test('integration: rate limit on a free model marks it exhausted for 1 hour', as
   const saved = JSON.parse(fs.readFileSync(freeStatePath, 'utf8'));
   assert.equal(saved.exhaustedModels[DEEPSEEK_FREE].until, '2026-12-21T01:30:00.000Z');
   assert.match(saved.exhaustedModels[DEEPSEEK_FREE].reason, /rate limit/i);
+});
+
+test('integration: status "error" with Free usage limit reached in agent logs records exhaustedPools and falls back to Hydrogen', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const freeStatePath = path.join(dir, 'relay-free-state.json');
+
+  const r = await runRelay({
+    args: ['Create implemented.txt', '--code-only', '--cwd', dir],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      RELAY_NOW_ISO: '2026-12-21T00:30:00Z',
+      FAKE_PASEO_CODER_STATUS: '1:error'
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+
+  const calls = readCalls(callsFile);
+  const buildRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    buildRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [DEEPSEEK_FREE, HYDROGEN]
+  );
+
+  assert.ok(fs.existsSync(freeStatePath), 'free state file written when error logs contain limit text');
+  const saved = JSON.parse(fs.readFileSync(freeStatePath, 'utf8'));
+  assert.equal(saved.exhaustedPools.opencode, '2026-12-21');
+  assert.match(saved.poolEvents.opencode.reason, /Free usage limit reached/);
 });
 
 test('integration: --help prints usage with examples', async (t) => {

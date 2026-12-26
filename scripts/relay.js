@@ -251,20 +251,21 @@ async function runAgent({ provider, mode, cwd, title, timeout, prompt }) {
       err.agentId = id;
       throw err;
     }
+    const reportedError = parsed
+      ? [parsed.error, parsed.lastError].find((value) => typeof value === 'string' && value.trim())
+      : null;
     if (state && !['completed', 'idle', 'done', 'success'].includes(state)) {
       // "permission": it waits for an answer nobody gives here, for example to
       // the bridge's quota question. Stop it, or it could go on later beside
       // the next model, and pass on what it said.
-      let said = '';
+      const detail = reportedError
+        ? reportedError.trim()
+        : capTail((await agentAssistantText(id, cwd).catch(() => '')).trim(), 500);
       if (state === 'permission') {
-        said = capTail((await agentAssistantText(id, cwd).catch(() => '')).trim(), 500);
         await paseo(['stop', id], { cwd }).catch(() => {});
       }
-      throw new Error(`agent ${id} finished with status "${status}" instead of completed${said ? `: ${said}` : ''}`);
+      throw new Error(`agent ${id} finished with status "${status}" instead of completed${detail ? `: ${detail}` : ''}`);
     }
-    const reportedError = parsed
-      ? [parsed.error, parsed.lastError].find((value) => typeof value === 'string' && value.trim())
-      : null;
     if (reportedError) {
       throw new Error(`agent ${id} reported an error: ${reportedError.trim()}`);
     }
