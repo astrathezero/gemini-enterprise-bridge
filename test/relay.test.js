@@ -16,6 +16,7 @@ const {
   shouldSoftGuardHydrogen,
   isEnterpriseQuotaError,
   MONTHLY_RESERVE_PCT,
+  PAID_FIRST_PER_DAY_PCT,
   WEEKLY_LOW_REMAINING_PCT,
   ZONE_GREEN_FACTOR,
   FREE_SOFT_GUARD_RATIO,
@@ -32,6 +33,7 @@ const {
   parseQuotaWindows,
   parseMonthlyQuota,
   daysUntil,
+  monthlyQuotaPerDay,
   isLowMonthlyQuota,
   pruneSnapshots,
   computeBurnRate,
@@ -195,7 +197,37 @@ test('isLowMonthlyQuota: strictly below 3 percent per day of usable quota and 2 
       fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
     }
   );
-  assert.deepEqual(coderChainFor({ now, quota: quota(72) }), coderChainForTime(now));
+  assert.equal(PAID_FIRST_PER_DAY_PCT, 3.5);
+  assert.equal(monthlyQuotaPerDay(quota(72), now), 3.5);
+  assert.equal(monthlyQuotaPerDay(quota(71.9), now), 69.9 / 20);
+  assert.equal(monthlyQuotaPerDay(quota(1), now), 0);
+  assert.equal(monthlyQuotaPerDay(null, now), null);
+  assert.equal(monthlyQuotaPerDay({ remainingPct: NaN, resetsAt }, now), null);
+  assert.equal(monthlyQuotaPerDay({ remainingPct: 72, resetsAt: 'not-a-date' }, now), null);
+  assert.equal(monthlyQuotaPerDay({ remainingPct: 72, resetsAt: '2026-12-18T00:00:00Z' }, now), null);
+
+  assert.deepEqual(
+    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 72, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
+    {
+      coder: DEEPSEEK_GO,
+      fallbacks: [EMBER_GO, DEEPSEEK_FREE, HYDROGEN]
+    }
+  );
+  assert.deepEqual(
+    coderChainFor({ now: PEAK_NOW, quota: { remainingPct: 72, resetsAt: '2027-01-10T02:00:00Z' } }),
+    {
+      coder: EMBER_GO,
+      fallbacks: [DEEPSEEK_GO, DEEPSEEK_FREE, HYDROGEN]
+    }
+  );
+  assert.deepEqual(
+    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 71.9, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
+    coderChainForTime(OFF_PEAK_NOW)
+  );
+  assert.deepEqual(
+    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 65, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
+    coderChainForTime(OFF_PEAK_NOW)
+  );
 });
 
 test('parseQuotaWindows: reads monthly and weekly windows from opencode-go entry', () => {
@@ -344,9 +376,13 @@ test('quotaZone: red/yellow/green boundaries with 2 percent reserve floor, legac
   }), 'green');
 });
 
-test('coderChainForZone: clean free models -> Hydrogen -> Paid Go in every zone', () => {
+test('coderChainForZone: Daily Free First by default, Paid Go first in green when paidFirst is true', () => {
   for (const now of [OFF_PEAK_NOW, PEAK_NOW]) {
     assert.deepEqual(coderChainForZone({ now, zone: 'red' }), {
+      coder: DEEPSEEK_FREE,
+      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
+    });
+    assert.deepEqual(coderChainForZone({ now, zone: 'red', paidFirst: true }), {
       coder: DEEPSEEK_FREE,
       fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
     });
@@ -355,13 +391,29 @@ test('coderChainForZone: clean free models -> Hydrogen -> Paid Go in every zone'
     coder: DEEPSEEK_FREE,
     fallbacks: chainFallbacks([DEEPSEEK_GO])
   });
+  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'yellow', paidFirst: true }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: chainFallbacks([DEEPSEEK_GO])
+  });
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'yellow' }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: chainFallbacks([EMBER_GO])
+  });
+  assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'yellow', paidFirst: true }), {
     coder: DEEPSEEK_FREE,
     fallbacks: chainFallbacks([EMBER_GO])
   });
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green' }), coderChainForTime(OFF_PEAK_NOW));
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green' }), coderChainForTime(PEAK_NOW));
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW }), coderChainForTime(OFF_PEAK_NOW));
+  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green', paidFirst: true }), {
+    coder: DEEPSEEK_GO,
+    fallbacks: [EMBER_GO, DEEPSEEK_FREE, HYDROGEN]
+  });
+  assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green', paidFirst: true }), {
+    coder: EMBER_GO,
+    fallbacks: [DEEPSEEK_GO, DEEPSEEK_FREE, HYDROGEN]
+  });
 });
 
 test('parseArgs: time-dependent defaults for injected off-peak and on-peak instants', () => {
@@ -1504,20 +1556,70 @@ test('integration: monthly quota at or below the 2 percent reserve floor is alwa
   assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
 });
 
-test('integration: high monthly quota keeps the green time-based chain with DeepSeek Free first', async (t) => {
+test('integration: green monthly quota >= 3.5%/day runs Paid Go first off-peak and falls back to DeepSeek Free -> Hydrogen', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(72)),
+      RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
+      FAKE_PASEO_FAIL_CODER_RUNS: '3'
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout, /OpenCode Go monthly quota: 72\.0% remaining/);
+  assert.match(r.stdout, /-> green chain \(paid-first\)/);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [DEEPSEEK_GO, EMBER_GO, DEEPSEEK_FREE, HYDROGEN]
+  );
+});
+
+test('integration: green monthly quota >= 3.5%/day runs Ember Go first on peak and falls back to DeepSeek Free -> Hydrogen', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t);
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: {
+      RELAY_NOW_ISO: PEAK_NOW.toISOString(),
+      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(72, '2027-01-10T02:00:00Z')),
+      RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
+      FAKE_PASEO_FAIL_CODER_RUNS: '3'
+    }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout, /-> green chain \(paid-first\)/);
+
+  const calls = readCalls(callsFile);
+  const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+  assert.deepEqual(
+    coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+    [EMBER_GO, DEEPSEEK_GO, DEEPSEEK_FREE, HYDROGEN]
+  );
+});
+
+test('integration: green monthly quota below 3.5%/day keeps Daily Free First with DeepSeek Free first', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
     cwd: dir, fakeBin, callsFile, stateFile,
     env: {
-      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(72)),
+      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(65)),
       RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
       FAKE_PASEO_FAIL_CODER_RUNS: '0'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-  assert.match(r.stdout, /OpenCode Go monthly quota: 72\.0% remaining/);
+  assert.match(r.stdout, /OpenCode Go monthly quota: 65\.0% remaining/);
+  assert.match(r.stdout, /3\.15%\/day/);
+  assert.match(r.stdout, /-> green chain$/m);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
@@ -1579,7 +1681,7 @@ test('integration: weekly quota cap forces red and Daily Free First even off-pea
   assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
 });
 
-test('integration: green zone with enough quota keeps the off-peak DeepSeek chain and records a snapshot', async (t) => {
+test('integration: green zone with enough quota runs paid-first off-peak DeepSeek Go and records a snapshot', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const statePath = path.join(dir, 'relay-usage-state.json');
@@ -1597,12 +1699,12 @@ test('integration: green zone with enough quota keeps the off-peak DeepSeek chai
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout, /burn rate 1\.50%\/day/);
-  assert.match(r.stdout, /-> green chain/);
+  assert.match(r.stdout, /-> green chain \(paid-first\)/);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.equal(coderRuns.length, 1);
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO);
 
   const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   assert.ok(Array.isArray(saved));

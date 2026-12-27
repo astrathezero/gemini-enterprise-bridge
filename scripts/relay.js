@@ -24,6 +24,7 @@ const execFileAsync = promisify(execFile);
 const {
   USAGE,
   MONTHLY_RESERVE_PCT,
+  PAID_FIRST_PER_DAY_PCT,
   DEFAULT_CODER_FREE_FALLBACKS,
   parseArgs,
   extractPlan,
@@ -674,6 +675,7 @@ async function main(argv) {
   // 4. Code.
   if (!opts.coderExplicit && !opts.coderFallbackExplicit) {
     let zone = 'green';
+    let paidFirst = false;
     try {
       const resolved = await resolveQuota(cwd);
       const monthly = resolved ? resolved.monthly : null;
@@ -691,6 +693,7 @@ async function main(argv) {
         const days = daysUntil(monthly.resetsAt, now);
         const usablePct = Math.max(0, monthly.remainingPct - MONTHLY_RESERVE_PCT);
         const perDay = days > 0 ? usablePct / days : null;
+        paidFirst = zone === 'green' && perDay !== null && perDay >= PAID_FIRST_PER_DAY_PCT;
         const parts = [
           `[2/4] OpenCode Go monthly quota: ${monthly.remainingPct.toFixed(1)}% remaining`,
           `${days.toFixed(2)} day(s) until reset`
@@ -699,21 +702,23 @@ async function main(argv) {
         parts.push(`burn rate ${burnRate === null ? 'none' : `${burnRate.toFixed(2)}%/day`}`);
         parts.push(`weekly ${weekly ? `${weekly.remainingPct.toFixed(1)}% remaining` : 'unavailable'}`);
         parts.push(`${MONTHLY_RESERVE_PCT}% monthly reserve floor kept (usable ${usablePct.toFixed(1)}%)`);
-        note(`${parts.join(', ')} -> ${zone} chain`);
+        note(`${parts.join(', ')} -> ${zone} chain${paidFirst ? ' (paid-first)' : ''}`);
       } else {
         note('[2/4] OpenCode Go monthly quota unavailable; using time-based chain');
       }
     } catch (err) {
       note(`[2/4] OpenCode Go quota check failed (${err && err.message ? err.message : err}); using time-based chain`);
       zone = 'green';
+      paidFirst = false;
     }
-    const chain = coderChainForZone({ now, zone });
+    const chain = coderChainForZone({ now, zone, paidFirst });
     opts.coder = chain.coder;
     opts.coderFallback = chain.fallbacks.length ? chain.fallbacks[0] : null;
     opts.coderFallbacks = [...chain.fallbacks];
     if (isServerPlan(plan)) {
       opts.coder = CODER_EMBER;
-      opts.coderFallbacks = chain.fallbacks.filter((p) => p !== CODER_HYDROGEN);
+      opts.coderFallbacks = (paidFirst ? [chain.coder, ...chain.fallbacks] : chain.fallbacks)
+        .filter((p) => p !== CODER_HYDROGEN && p !== CODER_EMBER);
       note(`[2/4] the plan works on a server; coding with ${shortModel(CODER_EMBER)}`);
     }
   }
