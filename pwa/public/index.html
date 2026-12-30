@@ -21,6 +21,10 @@
         </div>
       </div>
       <div class="topbar-actions">
+        <div class="view-tabs" role="tablist" aria-label="Dashboard view">
+          <button class="view-tab" type="button" role="tab" id="consoleTab" data-view="console" aria-selected="true" aria-controls="consoleView">Console</button>
+          <button class="view-tab" type="button" role="tab" id="quotaTab" data-view="quota" aria-selected="false" aria-controls="quotaView" tabindex="-1">Media Quota</button>
+        </div>
         <span class="pill" id="bridgePill" data-state="down">
           <span class="dot" aria-hidden="true"></span>
           <span id="bridgePillText">offline</span>
@@ -29,7 +33,7 @@
       </div>
     </header>
 
-    <main class="layout">
+    <main class="layout" id="consoleView">
       <section class="card status-card">
         <div class="status-grid">
           <div class="stat">
@@ -104,6 +108,101 @@
           <li class="activity-empty">No traffic yet. SDK calls, uploads and console prompts show up here.</li>
         </ul>
       </section>
+    </main>
+
+    <main class="quota-layout" id="quotaView" hidden>
+      <div class="safety-banner" role="note">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3l7 3v5c0 4.4-2.9 8-7 10-4.1-2-7-5.6-7-10V6l7-3z" />
+          <path d="M9.3 12.2l1.9 1.9 3.5-3.7" />
+        </svg>
+        <p>Paid overage / Google One AI Credits are disabled in Media Gateway. Still images use 0-credit pools; Flow credits are used only for explicit video requests.</p>
+      </div>
+
+      <section class="card quota-overview">
+        <div class="console-head quota-head">
+          <h2>Media Quota Overview</h2>
+          <span class="mono tiny" id="quotaUpdatedAt">never updated</span>
+          <span class="spacer"></span>
+          <div class="quota-actions">
+            <button class="btn ghost small" id="quotaRefreshBtn" type="button">Refresh</button>
+            <button class="btn small" id="quotaProbeBtn" type="button">Sync Probe</button>
+          </div>
+        </div>
+        <div class="quota-body">
+          <p class="quota-status mono tiny" id="quotaStatus" role="status" aria-live="polite"></p>
+          <div class="quota-summary-grid">
+            <div class="stat">
+              <span class="label">Ready Profiles</span>
+              <strong class="num" id="qReadyProfiles">—</strong>
+            </div>
+            <div class="stat">
+              <span class="label">NB3 1K Remaining</span>
+              <strong class="num" id="qNb31k">—</strong>
+            </div>
+            <div class="stat">
+              <span class="label">NB3 2K Remaining</span>
+              <strong class="num" id="qNb32k">—</strong>
+            </div>
+            <div class="stat">
+              <span class="label">NB2 Shared Remaining</span>
+              <strong class="num" id="qNb2Shared">—</strong>
+            </div>
+            <div class="stat">
+              <span class="label">Flow Video Credits</span>
+              <strong class="num" id="qVideoCredits">—</strong>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card quota-login-card" id="needsLoginCard" hidden>
+        <div class="console-head">
+          <h2>Profiles Needing Login</h2>
+          <span class="mono tiny" id="needsLoginCount"></span>
+        </div>
+        <ul class="login-list" id="needsLoginList"></ul>
+      </section>
+
+      <div class="quota-grid">
+        <section class="card quota-card">
+          <div class="console-head">
+            <h2>Google Flow Profiles</h2>
+            <span class="mono tiny" id="flowProfilesCount"></span>
+          </div>
+          <div class="flow-profiles-grid" id="flowProfilesList"></div>
+        </section>
+
+        <section class="card quota-card">
+          <div class="console-head">
+            <h2>Gemini Web</h2>
+            <span class="pill" id="geminiWebPill" data-state="down">
+              <span class="dot" aria-hidden="true"></span>
+              <span id="geminiWebPillText">unknown</span>
+            </span>
+          </div>
+          <div class="quota-body" id="geminiWebBody"></div>
+        </section>
+
+        <section class="card quota-card">
+          <div class="console-head">
+            <h2>Google Antigravity</h2>
+            <span class="pill" id="antigravityPill" data-state="down">
+              <span class="dot" aria-hidden="true"></span>
+              <span id="antigravityPillText">not configured</span>
+            </span>
+          </div>
+          <div class="quota-body" id="antigravityBody"></div>
+        </section>
+
+        <section class="card quota-card">
+          <div class="console-head">
+            <h2>Models Catalog</h2>
+            <span class="mono tiny" id="modelsCount"></span>
+          </div>
+          <div class="models-grid" id="mediaModelsList"></div>
+        </section>
+      </div>
     </main>
 
     <footer class="footer">

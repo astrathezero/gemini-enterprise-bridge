@@ -13,6 +13,8 @@
     "icons": "node scripts/make-pwa-icons.js",
     "relay": "node scripts/relay.js",
     "free-state": "node scripts/free-state.js",
+    "media:worker": "${MEDIA_WORKER_PYTHON:-$HOME/.google_flow_video/.venv/bin/python} ${MEDIA_WORKER_DIR:-../google_flow_video}/scripts/media_worker.py serve",
+    "media:refresh": "${MEDIA_WORKER_PYTHON:-$HOME/.google_flow_video/.venv/bin/python} ${MEDIA_WORKER_DIR:-../google_flow_video}/scripts/refresh_sessions.py",
     "app": "./launch-headless.sh --app",
     "app:login": "./launch-headless.sh --login https://aipass.go.th",
     "app:enterprise": "./launch-headless.sh --app https://aipass.go.th https://vertexaisearch.cloud.google",
