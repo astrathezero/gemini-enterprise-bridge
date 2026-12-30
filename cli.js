@@ -31,6 +31,9 @@ const { TabPool, ThreadLocks } = require('./lib/tabpool');
 const accounts = require('./lib/accounts');
 const { QuotaPauses } = require('./lib/quota');
 const { statePath } = require('./lib/statedir');
+const { MediaQuotaLedger } = require('./lib/media-quota');
+const { MediaRouter, createHttpWorkerClient } = require('./lib/media-router');
+const { createMediaHttpHandler } = require('./lib/media-http');
 const redactSecrets = redactModule.redactSecrets;
 const isRedactEnabled = redactModule.isRedactEnabled;
 
@@ -242,6 +245,7 @@ function resolveFileItem(item, index = 1) {
 
 // CLI Argument Parsing
 const args = process.argv.slice(2);
+const mediaWorkerUrl = process.env.BRIDGE_MEDIA_WORKER_URL || 'http://127.0.0.1:3199';
 
 if (args.includes('--help') || args.includes('-h')) {
   console.log(`
@@ -261,6 +265,8 @@ OPTIONS:
                           new      a fresh webchat conversation for every request
                           current  type everything into whatever chat is open (old behaviour)
   --no-repl             Disable the interactive CLI prompt (for daemons / Docker)
+  --media-login <profile>  Open headed login browser via media worker
+  --media-quota         Print current media quota summary JSON and exit
   -t, --test            Verify syntax, test configuration, and exit cleanly
   -h, --help            Show this help manual
 
@@ -328,6 +334,7 @@ ENVIRONMENT:
                             (default) | text | off
   BRIDGE_SUGGESTIONS_WAIT_MS how long to wait for the suggestion chips
                             after an answer (default: 2500)
+  BRIDGE_MEDIA_WORKER_URL   Media worker base URL (default: http://127.0.0.1:3199)
 
 ENDPOINTS:
   GET  /v1/models             OpenAI-compatible models list (Anthropic shape when an anthropic-version header is sent)
@@ -335,6 +342,14 @@ ENDPOINTS:
   POST /v1/messages           Anthropic Messages API (streaming & non-streaming, tools)
   POST /v1/messages/count_tokens  Anthropic token-count estimate
   GET  /v1/usage              Estimated token totals (input, output, cache read/write) since start
+  GET  /v1/media/models       Media Gateway model catalog
+  GET  /v1/media/quota        Media Gateway quota summary
+  POST /v1/media/probe        Probe media profiles via the media worker
+  POST /v1/media/profiles/:profile/login  Open headed login browser via the media worker
+  POST /v1/images/generations OpenAI-compatible image generation
+  POST /v1/images/edits       OpenAI-compatible image edit with reference images (multipart/form-data)
+  POST /v1/videos/generations Async Flow video generation (returns 202 job ID)
+  GET  /v1/videos/:id         Poll video generation status and download URL
   WS   ws://localhost:<port>  Bi-directional communication with Chrome extension
 `);
   process.exit(0);
@@ -343,6 +358,38 @@ ENDPOINTS:
 if (args.includes('--test')) {
   console.log('\x1b[32m[Gemini Bridge Test]\x1b[0m Syntax and configuration valid.');
   process.exit(0);
+}
+
+if (args.includes('--media-quota')) {
+  const ledger = new MediaQuotaLedger();
+  console.log(JSON.stringify(ledger.getQuotaSummary(), null, 2));
+  process.exit(0);
+}
+
+if (args.includes('--media-login')) {
+  const loginIndex = args.indexOf('--media-login');
+  const profile = args[loginIndex + 1];
+  if (!profile || profile.startsWith('--')) {
+    console.error('Usage: node cli.js --media-login <profile> [--timeout <seconds>]');
+    process.exit(1);
+  }
+  const timeoutRaw = readArg('--timeout');
+  const timeoutSec = timeoutRaw == null ? 300 : Number(timeoutRaw);
+  if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
+    console.error('--timeout must be a positive number of seconds');
+    process.exit(1);
+  }
+  createHttpWorkerClient({ baseUrl: mediaWorkerUrl })
+    .login(profile, timeoutSec)
+    .then((result) => {
+      console.log(JSON.stringify(result, null, 2));
+      process.exit(0);
+    })
+    .catch((err) => {
+      console.error(err && err.message ? err.message : String(err));
+      process.exit(1);
+    });
+  return;
 }
 
 const isSafeMode = !args.includes('--fast') && process.env.BRIDGE_FAST !== '1';
@@ -3405,6 +3452,29 @@ function start() {
     logActivity
   });
 
+  const mediaLedger = new MediaQuotaLedger();
+  const mediaWorkerClient = createHttpWorkerClient({ baseUrl: mediaWorkerUrl });
+  const mediaRouter = new MediaRouter({
+    ledger: mediaLedger,
+    workerClient: mediaWorkerClient,
+    getActiveChatProfiles: () => {
+      const active = new Set();
+      for (const tab of liveTabs()) {
+        const account = accounts.accountOf(tab);
+        if (!account) continue;
+        const value = String(account).toLowerCase();
+        active.add(value);
+        if (value.includes('@')) active.add(value.slice(0, value.indexOf('@')));
+      }
+      return active;
+    }
+  });
+  const mediaHttp = createMediaHttpHandler({
+    ledger: mediaLedger,
+    router: mediaRouter,
+    workerClient: mediaWorkerClient
+  });
+
   const server = http.createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -3421,6 +3491,8 @@ function start() {
 
     // PWA control panel: static app shell + /api/* routes on the same port.
     if (pwa.handle(req, res, pathname)) return;
+
+    if (mediaHttp.handle(req, res, pathname)) return;
 
     if (req.method === 'GET' && (pathname === '/v1/usage' || pathname === '/usage')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -3708,6 +3780,9 @@ function start() {
     console.log(`Anthropic API:   POST /v1/messages at http://localhost:${WS_PORT}/v1/messages`);
     console.log(`Control Panel:   http://localhost:${WS_PORT}/  (installable PWA)`);
     console.log(`File Upload:     POST http://localhost:${WS_PORT}/upload, /v1/files`);
+    console.log(
+      `Media Gateway:   POST /v1/images/generations, POST /v1/images/edits, GET /v1/media/quota`
+    );
     console.log(`WebSocket Bridge: ws://localhost:${WS_PORT}`);
     if (BIND_HOST) console.log(`Bind Host:       ${BIND_HOST}`);
     console.log(`Safety Mode:     ${isSafeMode ? '\x1b[32mEnabled (1500ms pacing + humanized jitter)\x1b[0m' : '\x1b[33mDisabled (--fast active)\x1b[0m'}`);

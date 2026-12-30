@@ -5,7 +5,7 @@
  * and the Chrome extension do the work.
  */
 
-const CACHE = 'gemini-bridge-shell-v2';
+const CACHE = 'gemini-bridge-shell-v3';
 
 const SHELL = [
   '/',

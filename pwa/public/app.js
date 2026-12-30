@@ -28,7 +28,33 @@ const els = {
   activityCount: document.getElementById('activityCount'),
   endpointBase: document.getElementById('endpointBase'),
   clock: document.getElementById('clock'),
-  toast: document.getElementById('toast')
+  toast: document.getElementById('toast'),
+  consoleTab: document.getElementById('consoleTab'),
+  quotaTab: document.getElementById('quotaTab'),
+  consoleView: document.getElementById('consoleView'),
+  quotaView: document.getElementById('quotaView'),
+  quotaUpdatedAt: document.getElementById('quotaUpdatedAt'),
+  quotaRefreshBtn: document.getElementById('quotaRefreshBtn'),
+  quotaProbeBtn: document.getElementById('quotaProbeBtn'),
+  quotaStatus: document.getElementById('quotaStatus'),
+  qReadyProfiles: document.getElementById('qReadyProfiles'),
+  qNb31k: document.getElementById('qNb31k'),
+  qNb32k: document.getElementById('qNb32k'),
+  qNb2Shared: document.getElementById('qNb2Shared'),
+  qVideoCredits: document.getElementById('qVideoCredits'),
+  needsLoginCard: document.getElementById('needsLoginCard'),
+  needsLoginCount: document.getElementById('needsLoginCount'),
+  needsLoginList: document.getElementById('needsLoginList'),
+  flowProfilesCount: document.getElementById('flowProfilesCount'),
+  flowProfilesList: document.getElementById('flowProfilesList'),
+  geminiWebPill: document.getElementById('geminiWebPill'),
+  geminiWebPillText: document.getElementById('geminiWebPillText'),
+  geminiWebBody: document.getElementById('geminiWebBody'),
+  antigravityPill: document.getElementById('antigravityPill'),
+  antigravityPillText: document.getElementById('antigravityPillText'),
+  antigravityBody: document.getElementById('antigravityBody'),
+  modelsCount: document.getElementById('modelsCount'),
+  mediaModelsList: document.getElementById('mediaModelsList')
 };
 
 const state = {
@@ -44,7 +70,12 @@ const state = {
   activitySeq: -1,
   busy: false,
   attachment: null,
-  serverReachable: false
+  serverReachable: false,
+  view: 'console',
+  quota: null,
+  models: null,
+  quotaLoading: false,
+  quotaError: null
 };
 
 /* ---------------- helpers ---------------- */
@@ -79,6 +110,50 @@ function formatDuration(ms) {
   if (m < 60) return `${m}m ${s % 60}s`;
   const h = Math.floor(m / 60);
   return `${h}h ${m % 60}m`;
+}
+
+function formatNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString() : '—';
+}
+
+function formatTs(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
+}
+
+function statusPill(text, stateName) {
+  const pill = el('span', 'pill');
+  pill.dataset.state = stateName;
+  const dot = el('span', 'dot');
+  dot.setAttribute('aria-hidden', 'true');
+  pill.append(dot, el('span', '', text));
+  return pill;
+}
+
+async function fetchJson(url) {
+  const res = await fetch(url, { cache: 'no-store' });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const message = (data && data.error && data.error.message) || `Request failed (HTTP ${res.status})`;
+    throw new Error(message);
+  }
+  if (!data) throw new Error('Invalid JSON response');
+  return data;
+}
+
+async function postJson(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const message = (data && data.error && data.error.message) || `Request failed (HTTP ${res.status})`;
+    throw new Error(message);
+  }
+  return data || {};
 }
 
 /* ---------------- status ---------------- */
@@ -331,6 +406,409 @@ async function loadActivity() {
   }
 }
 
+/* ---------------- media quota ---------------- */
+
+const FLOW_POOLS = [
+  ['flow:nb3_1k', 'NB3 1K'],
+  ['flow:nb3_2k', 'NB3 2K'],
+  ['flow:nb2_shared', 'NB2 Shared'],
+  ['flow:upscale_2k', 'Upscale 2K']
+];
+
+function setQuotaStatus(message, stateName) {
+  els.quotaStatus.textContent = message || '';
+  if (stateName) els.quotaStatus.dataset.state = stateName;
+  else delete els.quotaStatus.dataset.state;
+}
+
+function meterRow(label, pool) {
+  const p = pool || {};
+  const used = typeof p.used === 'number' && Number.isFinite(p.used) ? p.used : 0;
+  const limit = typeof p.limit === 'number' && Number.isFinite(p.limit) ? p.limit : 0;
+  const remaining = typeof p.remaining === 'number' && Number.isFinite(p.remaining) ? p.remaining : null;
+
+  const row = el('div', 'meter-row');
+  const top = el('div', 'meter-top');
+  top.appendChild(el('span', 'meter-label', label));
+  top.appendChild(el('span', 'meter-value', `${formatNumber(used)} / ${formatNumber(limit)}`));
+  row.appendChild(top);
+
+  const track = el('div', 'meter-track');
+  const fill = el('div', 'meter-fill');
+  const usedPct = limit > 0 ? Math.min(100, Math.max(0, (used / limit) * 100)) : 0;
+  fill.style.width = `${usedPct}%`;
+  let level = 'bad';
+  if (limit > 0 && remaining != null) {
+    const ratio = remaining / limit;
+    if (ratio > 0.5) level = 'ok';
+    else if (ratio > 0.25) level = 'warn';
+  }
+  fill.dataset.level = level;
+  fill.setAttribute('aria-hidden', 'true');
+  track.appendChild(fill);
+  row.appendChild(track);
+
+  const meta = el('div', 'meter-meta');
+  meta.appendChild(el('span', '', `remaining ${remaining == null ? '—' : formatNumber(remaining)}`));
+  meta.appendChild(el('span', '', p.resets_at ? `resets ${formatTs(p.resets_at)}` : 'no reset scheduled'));
+  row.appendChild(meta);
+  return row;
+}
+
+function flowProfileCard(profile) {
+  const card = el('div', 'profile-card');
+  const head = el('div', 'profile-head');
+  head.appendChild(el('span', 'profile-name', profile.profile || '—'));
+  if (profile.plan) head.appendChild(el('span', 'plan-badge', String(profile.plan)));
+  head.appendChild(statusPill(profile.needs_login ? 'needs login' : 'ready', profile.needs_login ? 'down' : 'up'));
+  card.appendChild(head);
+
+  const credits = el('div', 'profile-credits');
+  credits.appendChild(document.createTextNode('Flow video credits: '));
+  credits.appendChild(el('strong', 'num', formatNumber(profile.flow_credits)));
+  card.appendChild(credits);
+
+  const pools = profile.pools || {};
+  FLOW_POOLS.forEach(([key, label]) => card.appendChild(meterRow(label, pools[key])));
+  return card;
+}
+
+function loginRow(profile) {
+  const row = el('li', 'login-row');
+  row.appendChild(el('span', 'profile-name', profile.profile || '—'));
+  if (profile.plan) row.appendChild(el('span', 'plan-badge', String(profile.plan)));
+  row.appendChild(el('span', 'spacer'));
+  const status = el('span', 'login-status', '');
+  const btn = el('button', 'btn small', 'Login');
+  btn.type = 'button';
+  btn.addEventListener('click', () => triggerProfileLogin(profile.profile, btn, status));
+  row.append(status, btn);
+  return row;
+}
+
+function gwMetric(label, status, resetsAt) {
+  const wrap = el('span');
+  wrap.appendChild(document.createTextNode(`${label} `));
+  const value = el('b', '', status || 'unknown');
+  value.dataset.status = status || 'unknown';
+  wrap.appendChild(value);
+  if (resetsAt) wrap.appendChild(document.createTextNode(` · resets ${formatTs(resetsAt)}`));
+  return wrap;
+}
+
+function gwValue(label, value) {
+  const wrap = el('span');
+  wrap.appendChild(document.createTextNode(`${label} `));
+  wrap.appendChild(el('b', '', value == null || value === '' ? '—' : String(value)));
+  return wrap;
+}
+
+function capacityText(capacity) {
+  if (!capacity || typeof capacity !== 'object') return '';
+  const parts = [];
+  if (capacity.unit) parts.push(String(capacity.unit).replace(/_/g, ' '));
+  Object.entries(capacity).forEach(([key, value]) => {
+    if (key === 'unit' || key === 'shared_with' || key === 'capabilities') return;
+    const label = key.replace(/_/g, ' ');
+    if (typeof value === 'number') {
+      parts.push(`${label} ${formatNumber(value)}`);
+    } else if (typeof value === 'boolean') {
+      parts.push(`${label} ${value ? 'yes' : 'no'}`);
+    } else if (typeof value === 'string') {
+      parts.push(`${label} ${value.replace(/_/g, ' ')}`);
+    } else if (Array.isArray(value)) {
+      parts.push(`${label} ${value.join(', ')}`);
+    } else if (value && typeof value === 'object') {
+      const inner = Object.entries(value)
+        .map(([k, v]) => `${k} ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+        .join(', ');
+      if (inner) parts.push(`${label} ${inner}`);
+    }
+  });
+  return parts.join(' · ');
+}
+
+function renderModels() {
+  const models = Array.isArray(state.models) ? state.models : [];
+  els.mediaModelsList.textContent = '';
+  els.modelsCount.textContent = `${models.length} model${models.length === 1 ? '' : 's'}`;
+  if (!models.length) {
+    els.mediaModelsList.appendChild(el('p', 'empty-note', 'No models reported.'));
+    return;
+  }
+  models.forEach((model) => {
+    const item = el('div', 'model-item');
+    const top = el('div', 'model-top');
+    const type = model.type || 'model';
+    top.appendChild(el('span', 'model-id', String(model.id || 'unknown')));
+    const badge = el('span', 'type-badge', type);
+    badge.dataset.type = type;
+    top.appendChild(badge);
+    item.appendChild(top);
+
+    const meta = el('div', 'model-meta');
+    if (model.platform) meta.appendChild(el('span', '', String(model.platform)));
+    if (Array.isArray(model.resolutions) && model.resolutions.length) {
+      meta.appendChild(el('span', '', model.resolutions.join(' / ')));
+    }
+    if (meta.childNodes.length) item.appendChild(meta);
+
+    const cap = capacityText(model.remaining_capacity);
+    if (cap) item.appendChild(el('div', 'model-capacity', cap));
+    els.mediaModelsList.appendChild(item);
+  });
+}
+
+function renderGeminiWeb(gw, entries) {
+  const platform = gw || {};
+  const status = platform.status || 'unknown';
+  els.geminiWebPill.dataset.state = status === 'available' ? 'up' : status === 'exhausted' ? 'down' : 'wait';
+  els.geminiWebPillText.textContent = status;
+  els.geminiWebBody.textContent = '';
+
+  const summary = el('div', 'gw-summary');
+  summary.appendChild(el('span', 'num', `${formatNumber(platform.available_profiles)} available`));
+  summary.appendChild(el('span', 'num', `${formatNumber(platform.exhausted_profiles)} exhausted`));
+  els.geminiWebBody.appendChild(summary);
+
+  if (Array.isArray(platform.shared_with) && platform.shared_with.length) {
+    els.geminiWebBody.appendChild(
+      el('p', 'gw-note', `Shared compute pool with ${platform.shared_with.join(', ')}.`)
+    );
+  }
+
+  const list = el('div', 'gw-list');
+  if (!entries.length) {
+    list.appendChild(el('p', 'empty-note', 'No profiles reported.'));
+  }
+  entries.forEach((profile) => {
+    const row = el('div', 'gw-row');
+    const head = el('div', 'gw-row-head');
+    head.appendChild(el('span', 'profile-name', profile.profile || '—'));
+    if (profile.plan) head.appendChild(el('span', 'plan-badge', String(profile.plan)));
+    row.appendChild(head);
+
+    const gem = profile.gemini_web || {};
+    const compute = gem.compute_5h || {};
+    const weekly = gem.weekly || {};
+    const metrics = el('div', 'gw-metrics');
+    metrics.appendChild(gwMetric('5h', compute.status, compute.resets_at));
+    metrics.appendChild(gwMetric('weekly', weekly.status, weekly.resets_at));
+    metrics.appendChild(gwValue('download', gem.download_resolution));
+    metrics.appendChild(gwValue('batch', gem.batch_limit));
+    row.appendChild(metrics);
+    list.appendChild(row);
+  });
+  els.geminiWebBody.appendChild(list);
+}
+
+function renderAntigravity(ag) {
+  const data = ag || {};
+  const status = data.status || 'not_configured';
+  els.antigravityPill.dataset.state = status === 'available' ? 'up' : status === 'exhausted' ? 'down' : 'wait';
+  els.antigravityPillText.textContent = status.replace(/_/g, ' ');
+  els.antigravityBody.textContent = '';
+
+  const pct =
+    typeof data.remaining_pct === 'number' && Number.isFinite(data.remaining_pct) ? data.remaining_pct : null;
+  const minPct =
+    typeof data.min_threshold_pct === 'number' && Number.isFinite(data.min_threshold_pct)
+      ? data.min_threshold_pct
+      : 25;
+
+  const meta = el('div', 'ag-meta');
+  meta.appendChild(el('span', 'num', pct == null ? '— remaining' : `${formatNumber(pct)}% remaining`));
+  const badge = el('span', 'ag-badge', data.eligible ? 'eligible' : 'not eligible');
+  badge.dataset.eligible = String(Boolean(data.eligible));
+  meta.appendChild(badge);
+  meta.appendChild(el('span', '', data.resets_at ? `resets ${formatTs(data.resets_at)}` : 'no reset scheduled'));
+  els.antigravityBody.appendChild(meta);
+
+  const row = el('div', 'meter-row');
+  const track = el('div', 'meter-track has-threshold');
+  const fill = el('div', 'meter-fill');
+  fill.style.width = `${Math.min(100, Math.max(0, pct == null ? 0 : pct))}%`;
+  let level = 'bad';
+  if (pct != null) {
+    if (pct > 50) level = 'ok';
+    else if (pct > minPct) level = 'warn';
+  }
+  fill.dataset.level = level;
+  fill.setAttribute('aria-hidden', 'true');
+  track.appendChild(fill);
+  const mark = el('div', 'threshold-mark');
+  mark.style.left = `${minPct}%`;
+  mark.setAttribute('aria-hidden', 'true');
+  track.appendChild(mark);
+  row.appendChild(track);
+
+  const caption = el('div', 'meter-meta');
+  caption.appendChild(el('span', '', `${formatNumber(minPct)}% minimum threshold`));
+  caption.appendChild(el('span', '', data.checked_at ? `checked ${formatTs(data.checked_at)}` : 'not checked'));
+  row.appendChild(caption);
+  els.antigravityBody.appendChild(row);
+}
+
+function renderQuota() {
+  const quota = state.quota;
+  if (!quota) return;
+  const platforms = quota.platforms || {};
+  const flow = platforms.flow || {};
+  const pools = flow.pools || {};
+  const profiles = quota.profiles || {};
+  const entries = Object.values(profiles).filter(Boolean);
+
+  els.quotaUpdatedAt.textContent = quota.generated_at ? `Updated ${formatTs(quota.generated_at)}` : 'never updated';
+
+  els.qReadyProfiles.textContent = `${formatNumber(flow.profiles_ready)} / ${formatNumber(flow.profiles_total)}`;
+  els.qNb31k.textContent = formatNumber(pools['flow:nb3_1k'] && pools['flow:nb3_1k'].remaining);
+  els.qNb32k.textContent = formatNumber(pools['flow:nb3_2k'] && pools['flow:nb3_2k'].remaining);
+  els.qNb2Shared.textContent = formatNumber(pools['flow:nb2_shared'] && pools['flow:nb2_shared'].remaining);
+
+  const credits = (flow.video_credits || [])
+    .map((entry) => (entry && typeof entry.credits === 'number' && Number.isFinite(entry.credits) ? entry.credits : null))
+    .filter((value) => value != null);
+  els.qVideoCredits.textContent = credits.length ? formatNumber(credits.reduce((sum, value) => sum + value, 0)) : '—';
+
+  const needsLogin = entries.filter((profile) => profile.needs_login);
+  els.needsLoginCard.hidden = needsLogin.length === 0;
+  els.needsLoginCount.textContent = `${needsLogin.length} profile${needsLogin.length === 1 ? '' : 's'}`;
+  els.needsLoginList.textContent = '';
+  needsLogin.forEach((profile) => els.needsLoginList.appendChild(loginRow(profile)));
+
+  els.flowProfilesList.textContent = '';
+  els.flowProfilesCount.textContent = `${entries.length} profile${entries.length === 1 ? '' : 's'}`;
+  if (!entries.length) {
+    els.flowProfilesList.appendChild(el('p', 'empty-note', 'No profiles reported.'));
+  } else {
+    entries.forEach((profile) => els.flowProfilesList.appendChild(flowProfileCard(profile)));
+  }
+
+  renderGeminiWeb(platforms.gemini_web, entries);
+  renderAntigravity(platforms.antigravity);
+  renderModels();
+}
+
+async function loadMediaQuota() {
+  if (state.quotaLoading) return;
+  state.quotaLoading = true;
+  try {
+    const [quota, models] = await Promise.all([
+      fetchJson('/v1/media/quota'),
+      fetchJson('/v1/media/models').catch((err) => ({ __error: err }))
+    ]);
+    state.quota = quota;
+    state.quotaError = null;
+    let modelsStale = false;
+    if (models && !models.__error) {
+      state.models = Array.isArray(models.data) ? models.data : [];
+    } else {
+      modelsStale = true;
+    }
+    renderQuota();
+    if (modelsStale) {
+      setQuotaStatus('Media quota updated, but the models catalog could not be refreshed — showing the last known catalog.', 'stale');
+    } else {
+      setQuotaStatus('', '');
+    }
+  } catch (err) {
+    state.quotaError = (err && err.message) || 'Network error';
+    if (state.quota) {
+      renderQuota();
+      setQuotaStatus(
+        `Offline or server error (${state.quotaError}) — showing stale snapshot from ${formatTs(state.quota.generated_at)}.`,
+        'stale'
+      );
+      if (state.quota.generated_at) {
+        els.quotaUpdatedAt.textContent = `Updated ${formatTs(state.quota.generated_at)} (stale)`;
+      }
+    } else {
+      setQuotaStatus(`Cannot load media quota: ${state.quotaError}`, 'error');
+      els.quotaUpdatedAt.textContent = 'never updated';
+    }
+  } finally {
+    state.quotaLoading = false;
+  }
+}
+
+async function triggerProbe() {
+  const btn = els.quotaProbeBtn;
+  if (btn.disabled) return;
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Probing…';
+  try {
+    const data = await postJson('/v1/media/probe', {});
+    if (data.quota) {
+      state.quota = data.quota;
+      state.quotaError = null;
+      renderQuota();
+    }
+    let modelsRefreshed = false;
+    try {
+      const models = await fetchJson('/v1/media/models');
+      state.models = Array.isArray(models.data) ? models.data : [];
+      renderModels();
+      modelsRefreshed = true;
+    } catch (err) {
+      /* keep the last known catalog */
+    }
+    if (modelsRefreshed) setQuotaStatus('', '');
+    else setQuotaStatus('Probe completed, but the models catalog could not be refreshed.', 'stale');
+
+    const results = data.probe && Array.isArray(data.probe.results) ? data.probe.results : null;
+    toast(results ? `Probe complete · ${results.length} profile${results.length === 1 ? '' : 's'}` : 'Probe complete');
+  } catch (err) {
+    const message = (err && err.message) || 'Probe failed';
+    toast(message, true);
+    setQuotaStatus(`Probe failed: ${message}`, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+async function triggerProfileLogin(profile, btn, statusNode) {
+  if (!profile || btn.disabled) return;
+  btn.disabled = true;
+  if (statusNode) statusNode.textContent = 'Opening login window…';
+  try {
+    const data = await postJson(`/v1/media/profiles/${encodeURIComponent(profile)}/login`, {
+      timeout_seconds: 300
+    });
+    if (statusNode) statusNode.textContent = data.status || 'awaiting_manual_login';
+    toast(`Login window requested for ${profile}`);
+  } catch (err) {
+    const message = (err && err.message) || 'Login request failed';
+    if (statusNode) statusNode.textContent = message;
+    toast(message, true);
+  } finally {
+    setTimeout(() => {
+      btn.disabled = false;
+    }, 4000);
+  }
+}
+
+function setActiveView(view, persist) {
+  const next = view === 'quota' ? 'quota' : 'console';
+  state.view = next;
+  els.consoleView.hidden = next !== 'console';
+  els.quotaView.hidden = next !== 'quota';
+  [els.consoleTab, els.quotaTab].forEach((tab) => {
+    const active = tab.dataset.view === next;
+    tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    tab.tabIndex = active ? 0 : -1;
+  });
+  if (persist !== false) {
+    try {
+      sessionStorage.setItem('gb-view', next);
+    } catch (err) {
+      /* storage unavailable */
+    }
+  }
+  if (next === 'quota') loadMediaQuota();
+}
+
 /* ---------------- events ---------------- */
 
 function clearAttachment() {
@@ -410,6 +888,25 @@ els.clearChat.addEventListener('click', () => {
   els.emptyState = empty;
 });
 
+/* ---------------- view switch ---------------- */
+
+els.consoleTab.addEventListener('click', () => setActiveView('console'));
+els.quotaTab.addEventListener('click', () => setActiveView('quota'));
+[els.consoleTab, els.quotaTab].forEach((tab) => {
+  tab.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+    event.preventDefault();
+    const next = state.view === 'console' ? 'quota' : 'console';
+    setActiveView(next);
+    (next === 'quota' ? els.quotaTab : els.consoleTab).focus();
+  });
+});
+els.quotaRefreshBtn.addEventListener('click', () => loadMediaQuota());
+els.quotaProbeBtn.addEventListener('click', triggerProbe);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.view === 'quota') loadMediaQuota();
+});
+
 /* ---------------- install ---------------- */
 
 let deferredInstall = null;
@@ -451,6 +948,14 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+let savedView = 'console';
+try {
+  savedView = sessionStorage.getItem('gb-view') || 'console';
+} catch (err) {
+  savedView = 'console';
+}
+setActiveView(savedView, false);
+
 renderStatus();
 connect();
 pollStatus();
@@ -459,4 +964,7 @@ setInterval(() => pollStatus(), 10000);
 setInterval(() => {
   // Refresh "x ago" labels without refetching.
   if (state.activitySeq >= 0) loadActivity();
+}, 30000);
+setInterval(() => {
+  if (state.view === 'quota' && !document.hidden) loadMediaQuota();
 }, 30000);
