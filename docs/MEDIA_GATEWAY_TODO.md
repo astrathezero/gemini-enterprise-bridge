@@ -1,6 +1,6 @@
 # Media Gateway — Progress & Backlog (feat/media-gateway)
 
-Updated: 2026-12-30 (14:01 +07:00)
+Updated: 2026-12-30 (14:52 +07:00)
 
 ## 1. Completed (Done & Verified)
 
@@ -17,15 +17,17 @@ Updated: 2026-12-30 (14:01 +07:00)
 - [x] สร้าง PWA Quota Dashboard ใน `pwa/public` (Overview, Flow pools progress bars, Gemini Web status, Antigravity status, ปุ่ม Login สำหรับ needs_login, Safety banner)
 - [x] Synced `POST /v1/media/probe` for all 7 profiles (plus_1, acct_free_1, default, free_3, free_2, plus_2, pending_login) plus Antigravity; 7/7 profiles ready (0 needs_login) after opening Flow on free_3 and free_2 via `--media-login`.
 - [x] Bug fix: fixed `--media-login` default `--timeout` handling in `cli.js` (`timeoutRaw == null ? 300 : Number(timeoutRaw)`) so omitting `--timeout` defaults to 300s instead of failing with `Number(null) === 0`, plus regression test in `test/media-http.test.js`.
+- [x] Live 2K native verification on AI Plus (Google Flow `flow/nano-banana-3-2k`, `2048x2048`): routed to `plus_1` (AI_PLUS), `flow:nb3_2k` decremented 75 -> 74, 0 video credits used, Free profiles untouched; verified native `2048x2048` JPEG (2.2 MB).
+- [x] Live Gemini Web fallback verification (`gemini-web/nano-banana-3`, 1K & 2K requests) + hardening in `gemini_web_image.py` (mode picker sidebar guard + EN/TH labels, `>=512px` image filter, DOM `<canvas>` fallback for revoked `blob:` URLs, `mattooltip`/`data-test-id` + lightbox Download button tuning). Note: Gemini Web Auto/Fast low-compute mode serves `864x1152` PNG (~1MP); use Google Flow `flow/nano-banana-3-2k` for true `2048x2048` 2K native.
 
 ## 2. Deferred / Saved For Later (เก็บไว้ทำภายหลัง — ห้ามลืม)
 
-- [ ] ทดสอบ live 2K native บนโปรไฟล์ AI Plus (plus_1 / plus_2) และตรวจยืนยันว่าดาวน์โหลดได้ความละเอียด 2K จริง โดยไม่แตะ Free profile
-- [ ] ทดสอบ live smoke test ฝั่ง Gemini Web fallback (`gemini_web_image.py` / `gemini-web/nano-banana-3`) ทั้ง 1K และ 2K download
+- [x] ทดสอบ live 2K native บนโปรไฟล์ AI Plus (`plus_1`) ยืนยันแล้ว — ดาวน์โหลดได้ native `2048x2048` JPEG (2.2 MB) ผ่าน Google Flow `flow/nano-banana-3-2k` โดยไม่แตะ Free profile (0 video credits)
+- [x] ทดสอบ live smoke test ฝั่ง Gemini Web fallback (`gemini_web_image.py` / `gemini-web/nano-banana-3`) ทั้ง 1K และ 2K ยืนยันแล้ว — Auto/Fast fallback ส่งออก `864x1152` PNG (หากต้องการ 2048px 2K จริงให้ใช้ Google Flow `flow/nano-banana-3-2k`)
 
 ## 3. Essential Next Tasks (งานจำเป็นที่ทำก่อนได้ทันที)
 
-- [x] All planned phases (Phase 1A–1C, Phase 2, Phase 3, PWA Dashboard, 7-profile probe sync, and `--timeout` fix) are complete and committed on `feat/media-gateway`; remaining work is live verification in Section 2.
+- [x] All planned phases (Phase 1A–1C, Phase 2, Phase 3, PWA Dashboard, 7-profile probe sync, `--timeout` fix) and all live verifications (Section 2) are complete on `feat/media-gateway` (optional next step: merge `feat/media-gateway` into `main` and add a LaunchAgent for `media_worker.py` on port 3199 if always-on auto-start is desired).
 
 ## 4. Detailed Implementation & Verification Log
 
@@ -59,6 +61,6 @@ Updated: 2026-12-30 (14:01 +07:00)
 
 ### Verification Summary
 
-- Python worker: 48/48 unit tests + `py_compile` passed.
+- Python worker: 54/54 unit tests + `py_compile` passed.
 - Node.js gateway: 633/633 tests (including 27 media-gateway + 23 media-http tests) and `cli.js --test` passed.
-- Live E2E verified: Flow 1K JPEG download (1024x1024, 0 credits), Thai infographic (10/10 lines accurate with Thai Text Guard), 7-profile + Antigravity probe sync.
+- Live E2E verified: Flow 1K JPEG download (1024x1024, 0 credits), Flow 2K native (`2048x2048` JPEG, 0 credits), Gemini Web 1K/2K fallback (`864x1152` PNG), Thai infographic (10/10 lines accurate with Thai Text Guard), 7-profile + Antigravity probe sync.
