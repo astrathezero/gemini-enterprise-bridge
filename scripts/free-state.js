@@ -25,7 +25,7 @@ const {
   HYDROGEN_SOFT_CAP_TOKENS,
   formatBangkokTime,
   freePool,
-  hydrogenUsage24h,
+  hydrogenUsageCycle,
   isFreeUsageLimitError,
   isModelExhausted,
   nextUtcMidnight,
@@ -61,11 +61,11 @@ Commands:
 Env:
   RELAY_FREE_STATE_FILE  State file path (default:
                          ~/.cache/relay/opencode-free-state.json)
-  BRIDGE_USAGE_LOG       Bridge usage log for the Hydrogen rolling 24h soft
-                         cap (default: usage.jsonl in the bridge's state folder;
-                         0/off/false/no/none disables it)
-  RELAY_HYDROGEN_TOKEN_LIMIT  Hydrogen rolling 24h sent-token soft cap
-                         (default: ${HYDROGEN_SOFT_CAP_TOKENS})
+  BRIDGE_USAGE_LOG       Bridge usage log for the daily Hydrogen soft cap
+                         resetting at 15:00 Bangkok (default: usage.jsonl in the
+                         bridge's state folder; 0/off/false/no/none disables it)
+  RELAY_HYDROGEN_TOKEN_LIMIT  Daily Hydrogen sent-token soft cap resetting
+                         at 15:00 Bangkok (default: ${HYDROGEN_SOFT_CAP_TOKENS})
 `;
 
 const VALUE_FLAGS = new Set(['--provider', '--pool', '--scope', '--until', '--reason']);
@@ -105,7 +105,7 @@ function hydrogenStatus(now = new Date()) {
       raw = '';
     }
   }
-  const usage = hydrogenUsage24h(raw, now);
+  const usage = hydrogenUsageCycle(raw, now);
   const limit = envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT') || HYDROGEN_SOFT_CAP_TOKENS;
   const guard = shouldSoftGuardHydrogen({ sentTokens: usage.sentTokens, limit });
   return {
@@ -119,7 +119,7 @@ function hydrogenStatus(now = new Date()) {
 
 function hydrogenLine(hydrogen) {
   const state = hydrogen.guarded ? 'EXHAUSTED (soft cap reached)' : 'AVAILABLE';
-  return `hydrogen: ${hydrogen.sentTokens} / ${hydrogen.limit} sent tokens (24h, ${hydrogen.requests} requests) ${state}`;
+  return `hydrogen: ${hydrogen.sentTokens} / ${hydrogen.limit} sent tokens (since 15:00 Bangkok, ${hydrogen.requests} requests) ${state}`;
 }
 
 function emptyFreeState() {
@@ -281,7 +281,7 @@ function runCheck(opts) {
       if (hydrogen.guarded) {
         console.log(
           `EXHAUSTED ${provider}: hydrogen soft cap reached ` +
-          `(${hydrogen.sentTokens} / ${hydrogen.limit} sent tokens in last 24h, ${hydrogen.requests} requests)`
+          `(${hydrogen.sentTokens} / ${hydrogen.limit} sent tokens since 15:00 Bangkok, ${hydrogen.requests} requests)`
         );
         return 1;
       }

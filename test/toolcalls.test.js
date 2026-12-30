@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseToolCalls } = require('../lib/toolcalls');
+const { parseToolCalls, canonicalCallKey } = require('../lib/toolcalls');
 
 const TOOLS = [
   {
@@ -408,4 +408,40 @@ test('a long file full of code fences in one JSON string is read in one pass', (
   const r = parseToolCalls(text, WRITE_TOOLS);
   assert.equal(r.validCalls[0].arguments.content, content);
   assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
+});
+
+test('parseToolCalls deduplicates identical repeated tool_call blocks regardless of key order', () => {
+  const text = [
+    'Starting now.',
+    '',
+    '```tool_call',
+    '{"name":"edit","arguments":{"path":"a.js","oldString":"x","newString":"y"}}',
+    '```',
+    '',
+    '```tool_call',
+    '{"name":"read_file","arguments":{"path":"b.js"}}',
+    '```',
+    '',
+    '```tool_call',
+    '{"name":"edit","arguments":{"newString":"y","path":"a.js","oldString":"x"}}',
+    '```',
+    '',
+    '```tool_call',
+    '{"name":"edit","arguments":{"path":"a.js","oldString":"x","newString":"y"}}',
+    '```',
+    '',
+    'Done.'
+  ].join('\n');
+  const r = parseToolCalls(text, [...TOOLS, ...WRITE_TOOLS]);
+  assert.deepEqual(r.calls, [
+    { name: 'edit', arguments: { path: 'a.js', oldString: 'x', newString: 'y' } },
+    { name: 'read_file', arguments: { path: 'b.js' } }
+  ]);
+  assert.deepEqual(r.validCalls, r.calls);
+  assert.equal(r.content, 'Starting now.\n\nDone.');
+  assert.deepEqual(r.problems, []);
+  assert.equal(
+    canonicalCallKey({ name: 'edit', arguments: { a: { y: 2, x: 1 }, b: 3 } }),
+    canonicalCallKey({ name: 'edit', arguments: { b: 3, a: { x: 1, y: 2 } } })
+  );
 });

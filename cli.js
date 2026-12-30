@@ -14,7 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const tools = require('./tools');
 const pwa = require('./pwa/server');
-const { parseToolCalls } = require('./lib/toolcalls');
+const { parseToolCalls, canonicalCallKey } = require('./lib/toolcalls');
 const promptBuilder = require('./lib/prompt');
 const { ThreadStore, saveThreadStores, loadThreadStores } = require('./lib/threads');
 const { sendWithBusyWait } = require('./lib/busywait');
@@ -2622,7 +2622,7 @@ async function completeChatOnce(payload, options = {}) {
     if (parsed.content) contentParts.push(parsed.content);
     const addCalls = (list) => {
       for (const c of list || []) {
-        const key = `${c.name}\0${JSON.stringify(c.arguments)}`;
+        const key = canonicalCallKey(c);
         if (keptKeys.has(key)) continue;
         keptKeys.add(key);
         keptCalls.push(c);
@@ -2674,12 +2674,8 @@ async function completeChatOnce(payload, options = {}) {
       parsed = parseToolCalls(result.text, parseTools);
       if (parsed.content) contentParts.push(parsed.content);
     }
-    const finalCalls = retries > 0
-      ? (() => {
-          addCalls(parsed.problems.length && keptCalls.length ? parsed.validCalls : parsed.calls);
-          return keptCalls;
-        })()
-      : parsed.calls;
+    addCalls(retries > 0 && parsed.problems.length && keptCalls.length ? parsed.validCalls : parsed.calls);
+    const finalCalls = keptCalls;
 
     const toolCalls = finalCalls.map((c) => ({
       id: newCallId(options.toolCallIdPrefix || 'call_'),

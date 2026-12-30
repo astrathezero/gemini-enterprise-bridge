@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -12,11 +13,12 @@ const {
   DEFAULT_CODER_FREE_FALLBACKS,
   CODER_HYDROGEN,
   HYDROGEN_SOFT_CAP_TOKENS,
-  hydrogenUsage24h,
+  hydrogenCycleStart,
+  hydrogenUsageCycle,
+  hydrogenSoftCapTokens,
   shouldSoftGuardHydrogen,
   isEnterpriseQuotaError,
   MONTHLY_RESERVE_PCT,
-  PAID_FIRST_PER_DAY_PCT,
   WEEKLY_LOW_REMAINING_PCT,
   ZONE_GREEN_FACTOR,
   FREE_SOFT_GUARD_RATIO,
@@ -133,7 +135,7 @@ test('isDeepSeekPeakTime: Bangkok peak windows and boundaries from UTC instants'
 
 test('coderChainForTime: clean free models -> Hydrogen -> off-peak DeepSeek -> Ember, peak Ember -> DeepSeek', () => {
   assert.equal(CODER_HYDROGEN, HYDROGEN);
-  assert.equal(HYDROGEN_SOFT_CAP_TOKENS, 4000000);
+  assert.equal(HYDROGEN_SOFT_CAP_TOKENS, 500000);
   assert.deepEqual(coderChainForTime(OFF_PEAK_NOW), {
     coder: DEEPSEEK_FREE,
     fallbacks: chainFallbacks([DEEPSEEK_GO, EMBER_GO])
@@ -197,9 +199,8 @@ test('isLowMonthlyQuota: strictly below 3 percent per day of usable quota and 2 
       fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
     }
   );
-  assert.equal(PAID_FIRST_PER_DAY_PCT, 3.5);
-  assert.equal(monthlyQuotaPerDay(quota(72), now), 3.5);
-  assert.equal(monthlyQuotaPerDay(quota(71.9), now), 69.9 / 20);
+  assert.equal(monthlyQuotaPerDay(quota(62), now), 3.0);
+  assert.equal(monthlyQuotaPerDay(quota(61.9), now), 59.9 / 20);
   assert.equal(monthlyQuotaPerDay(quota(1), now), 0);
   assert.equal(monthlyQuotaPerDay(null, now), null);
   assert.equal(monthlyQuotaPerDay({ remainingPct: NaN, resetsAt }, now), null);
@@ -207,26 +208,26 @@ test('isLowMonthlyQuota: strictly below 3 percent per day of usable quota and 2 
   assert.equal(monthlyQuotaPerDay({ remainingPct: 72, resetsAt: '2026-12-18T00:00:00Z' }, now), null);
 
   assert.deepEqual(
-    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 72, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
+    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 62, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
     {
-      coder: DEEPSEEK_GO,
-      fallbacks: [EMBER_GO, DEEPSEEK_FREE, HYDROGEN]
+      coder: DEEPSEEK_FREE,
+      fallbacks: chainFallbacks([DEEPSEEK_GO, EMBER_GO])
     }
   );
   assert.deepEqual(
-    coderChainFor({ now: PEAK_NOW, quota: { remainingPct: 72, resetsAt: '2027-01-10T02:00:00Z' } }),
+    coderChainFor({ now: PEAK_NOW, quota: { remainingPct: 62, resetsAt: '2027-01-10T02:00:00Z' } }),
     {
-      coder: EMBER_GO,
-      fallbacks: [DEEPSEEK_GO, DEEPSEEK_FREE, HYDROGEN]
+      coder: DEEPSEEK_FREE,
+      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
     }
   );
   assert.deepEqual(
-    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 71.9, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
-    coderChainForTime(OFF_PEAK_NOW)
+    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 61.9, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
+    coderChainForZone({ now: OFF_PEAK_NOW, zone: 'red' })
   );
   assert.deepEqual(
-    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 65, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
-    coderChainForTime(OFF_PEAK_NOW)
+    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 60, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
+    coderChainForZone({ now: OFF_PEAK_NOW, zone: 'red' })
   );
 });
 
@@ -376,13 +377,9 @@ test('quotaZone: red/yellow/green boundaries with 2 percent reserve floor, legac
   }), 'green');
 });
 
-test('coderChainForZone: Daily Free First by default, Paid Go first in green when paidFirst is true', () => {
+test('coderChainForZone: Daily Free First for every zone (red, yellow, green)', () => {
   for (const now of [OFF_PEAK_NOW, PEAK_NOW]) {
     assert.deepEqual(coderChainForZone({ now, zone: 'red' }), {
-      coder: DEEPSEEK_FREE,
-      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
-    });
-    assert.deepEqual(coderChainForZone({ now, zone: 'red', paidFirst: true }), {
       coder: DEEPSEEK_FREE,
       fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
     });
@@ -391,29 +388,13 @@ test('coderChainForZone: Daily Free First by default, Paid Go first in green whe
     coder: DEEPSEEK_FREE,
     fallbacks: chainFallbacks([DEEPSEEK_GO])
   });
-  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'yellow', paidFirst: true }), {
-    coder: DEEPSEEK_FREE,
-    fallbacks: chainFallbacks([DEEPSEEK_GO])
-  });
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'yellow' }), {
-    coder: DEEPSEEK_FREE,
-    fallbacks: chainFallbacks([EMBER_GO])
-  });
-  assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'yellow', paidFirst: true }), {
     coder: DEEPSEEK_FREE,
     fallbacks: chainFallbacks([EMBER_GO])
   });
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green' }), coderChainForTime(OFF_PEAK_NOW));
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green' }), coderChainForTime(PEAK_NOW));
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW }), coderChainForTime(OFF_PEAK_NOW));
-  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green', paidFirst: true }), {
-    coder: DEEPSEEK_GO,
-    fallbacks: [EMBER_GO, DEEPSEEK_FREE, HYDROGEN]
-  });
-  assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green', paidFirst: true }), {
-    coder: EMBER_GO,
-    fallbacks: [DEEPSEEK_GO, DEEPSEEK_FREE, HYDROGEN]
-  });
 });
 
 test('parseArgs: time-dependent defaults for injected off-peak and on-peak instants', () => {
@@ -1039,7 +1020,15 @@ test('shouldSoftGuardPool: guards at 80 percent of calibrated or overridden limi
   assert.deepEqual(shouldSoftGuardPool(), { guarded: false });
 });
 
-test('hydrogenUsage24h: sums sent_tokens for hydrogen entries in the last 24h only', () => {
+test('hydrogenCycleStart: most recent 15:00 Bangkok (08:00 UTC) boundary', () => {
+  assert.equal(hydrogenCycleStart(new Date('2026-12-21T12:00:00Z')).toISOString(), '2026-12-21T08:00:00.000Z');
+  assert.equal(hydrogenCycleStart(new Date('2026-12-21T08:00:00Z')).toISOString(), '2026-12-21T08:00:00.000Z');
+  assert.equal(hydrogenCycleStart(new Date('2026-12-21T07:59:00Z')).toISOString(), '2026-12-20T08:00:00.000Z');
+  assert.equal(hydrogenCycleStart(new Date('invalid')), null);
+  assert.equal(hydrogenCycleStart('not-a-date'), null);
+});
+
+test('hydrogenUsageCycle: sums sent_tokens for hydrogen entries since 15:00 Bangkok only', () => {
   const now = new Date('2026-12-21T12:00:00Z');
   const at = (iso) => iso;
   const line = (obj) => JSON.stringify(obj);
@@ -1047,34 +1036,44 @@ test('hydrogenUsage24h: sums sent_tokens for hydrogen entries in the last 24h on
     '',
     '   ',
     '{corrupt json',
-    line({ at: at('2026-12-20T12:00:00Z'), model: 'gemini-enterprise-hydrogen', served_model: 'Gemini 4 Hydrogen', usage: { sent_tokens: 100 } }),
+    line({ at: at('2026-12-21T08:00:00Z'), model: 'gemini-enterprise-hydrogen', served_model: 'Gemini 4 Hydrogen', usage: { sent_tokens: 100 } }),
     line({ at: at('2026-12-21T11:59:00Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 250 } }),
-    line({ at: at('2026-12-21T00:00:00Z'), served_model: 'Gemini 4 Hydrogen', usage: { sent_tokens: 50 } }),
+    line({ at: at('2026-12-21T10:00:00Z'), served_model: 'Gemini 4 Hydrogen', usage: { sent_tokens: 50 } }),
     line({ at: at('2026-12-21T01:00:00Z'), model: 'gemini-enterprise-neon', served_model: 'Gemini 4 Neon', usage: { sent_tokens: 9999 } }),
-    line({ at: at('2026-12-20T11:59:59Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 777 } }),
+    line({ at: at('2026-12-20T12:00:00Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 888 } }),
+    line({ at: at('2026-12-21T07:59:59Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 777 } }),
     line({ at: at('2026-12-21T12:00:01Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 888 } }),
-    line({ at: at('2026-12-21T06:00:00Z'), type: 'quota_exceeded', model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 555 } }),
-    line({ at: at('2026-12-21T06:00:00Z'), model: 'gemini-enterprise-hydrogen' }),
+    line({ at: at('2026-12-21T08:30:00Z'), type: 'quota_exceeded', model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 555 } }),
+    line({ at: at('2026-12-21T09:00:00Z'), model: 'gemini-enterprise-hydrogen' }),
     line({ at: 'not-a-date', model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 444 } }),
     line(null),
-    line({ at: at('2026-12-21T06:00:00Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 'bad' } })
+    line({ at: at('2026-12-21T09:30:00Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 'bad' } })
   ].join('\n');
-  // boundary entry (exactly 24h ago) + two more with tokens count; the
+  // entry exactly at the cycle start and two more with tokens count; the
   // no-usage and bad-sent_tokens hydrogen entries still count as requests.
-  assert.deepEqual(hydrogenUsage24h(text, now), { sentTokens: 400, requests: 5 });
-  assert.deepEqual(hydrogenUsage24h('', now), { sentTokens: 0, requests: 0 });
-  assert.deepEqual(hydrogenUsage24h(null, now), { sentTokens: 0, requests: 0 });
+  assert.deepEqual(hydrogenUsageCycle(text, now), { sentTokens: 400, requests: 5 });
+
+  const beforeReset = new Date('2026-12-21T07:59:00Z');
+  const prevCycleText = [
+    line({ at: at('2026-12-20T08:00:00Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 10 } }),
+    line({ at: at('2026-12-20T07:59:59Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 999 } }),
+    line({ at: at('2026-12-21T07:00:00Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 20 } }),
+    line({ at: at('2026-12-21T07:59:01Z'), model: 'gemini-enterprise-hydrogen', usage: { sent_tokens: 999 } })
+  ].join('\n');
+  assert.deepEqual(hydrogenUsageCycle(prevCycleText, beforeReset), { sentTokens: 30, requests: 2 });
+  assert.deepEqual(hydrogenUsageCycle('', now), { sentTokens: 0, requests: 0 });
+  assert.deepEqual(hydrogenUsageCycle(null, now), { sentTokens: 0, requests: 0 });
 });
 
 test('shouldSoftGuardHydrogen: guarded at or over the cap, custom limit honored', () => {
-  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 3999999 }), {
-    guarded: false, used: 3999999, limit: 4000000
+  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 499999 }), {
+    guarded: false, used: 499999, limit: 500000
   });
-  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 4000000 }), {
-    guarded: true, used: 4000000, limit: 4000000
+  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 500000 }), {
+    guarded: true, used: 500000, limit: 500000
   });
-  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 4000001 }), {
-    guarded: true, used: 4000001, limit: 4000000
+  assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 500001 }), {
+    guarded: true, used: 500001, limit: 500000
   });
   assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 10, limit: 10 }), {
     guarded: true, used: 10, limit: 10
@@ -1082,8 +1081,18 @@ test('shouldSoftGuardHydrogen: guarded at or over the cap, custom limit honored'
   assert.deepEqual(shouldSoftGuardHydrogen({ sentTokens: 9, limit: 10 }), {
     guarded: false, used: 9, limit: 10
   });
-  assert.deepEqual(shouldSoftGuardHydrogen({}), { guarded: false, used: 0, limit: 4000000 });
-  assert.deepEqual(shouldSoftGuardHydrogen(), { guarded: false, used: 0, limit: 4000000 });
+  assert.deepEqual(shouldSoftGuardHydrogen({}), { guarded: false, used: 0, limit: 500000 });
+  assert.deepEqual(shouldSoftGuardHydrogen(), { guarded: false, used: 0, limit: 500000 });
+});
+
+test('hydrogenSoftCapTokens: default 500000, positive override wins', () => {
+  assert.equal(hydrogenSoftCapTokens(), 500000);
+  assert.equal(hydrogenSoftCapTokens(undefined), 500000);
+  assert.equal(hydrogenSoftCapTokens(123), 123);
+  assert.equal(hydrogenSoftCapTokens(0), 500000);
+  assert.equal(hydrogenSoftCapTokens(-5), 500000);
+  assert.equal(hydrogenSoftCapTokens(NaN), 500000);
+  assert.equal(hydrogenSoftCapTokens('123'), 500000);
 });
 
 test('isEnterpriseQuotaError matches quota_exceeded, daily quota, and usage limit text', () => {
@@ -1556,7 +1565,7 @@ test('integration: monthly quota at or below the 2 percent reserve floor is alwa
   assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
 });
 
-test('integration: green monthly quota >= 3.5%/day runs Paid Go first off-peak and falls back to DeepSeek Free -> Hydrogen', async (t) => {
+test('integration: green monthly quota runs Daily Free First off-peak: DeepSeek Free -> Hydrogen -> DeepSeek Go -> Ember Go', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -1570,17 +1579,17 @@ test('integration: green monthly quota >= 3.5%/day runs Paid Go first off-peak a
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout, /OpenCode Go monthly quota: 72\.0% remaining/);
-  assert.match(r.stdout, /-> green chain \(paid-first\)/);
+  assert.match(r.stdout, /-> green chain$/m);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [DEEPSEEK_GO, EMBER_GO, DEEPSEEK_FREE, HYDROGEN]
+    [DEEPSEEK_FREE, HYDROGEN, DEEPSEEK_GO, EMBER_GO]
   );
 });
 
-test('integration: green monthly quota >= 3.5%/day runs Ember Go first on peak and falls back to DeepSeek Free -> Hydrogen', async (t) => {
+test('integration: green monthly quota runs Daily Free First on peak: DeepSeek Free -> Hydrogen -> Ember Go -> DeepSeek Go', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const r = await runRelay({
@@ -1594,31 +1603,36 @@ test('integration: green monthly quota >= 3.5%/day runs Ember Go first on peak a
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-  assert.match(r.stdout, /-> green chain \(paid-first\)/);
+  assert.match(r.stdout, /-> green chain$/m);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.deepEqual(
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
-    [EMBER_GO, DEEPSEEK_GO, DEEPSEEK_FREE, HYDROGEN]
+    [DEEPSEEK_FREE, HYDROGEN, EMBER_GO, DEEPSEEK_GO]
   );
 });
 
-test('integration: green monthly quota below 3.5%/day keeps Daily Free First with DeepSeek Free first', async (t) => {
+test('integration: green monthly quota below 3.0%/day keeps Daily Free First with DeepSeek Free first', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
+  const usageStatePath = path.join(dir, 'relay-usage-state.json');
+  const now = new Date('2026-12-21T00:30:00Z');
+  seedUsageSnapshots(usageStatePath, [
+    { at: new Date(now.getTime() - 4 * 86400000).toISOString(), remainingPct: 64 }
+  ]);
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
     cwd: dir, fakeBin, callsFile, stateFile,
     env: {
-      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(65)),
-      RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
+      FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(60)),
+      RELAY_USAGE_STATE_FILE: usageStatePath,
       FAKE_PASEO_FAIL_CODER_RUNS: '0'
     }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-  assert.match(r.stdout, /OpenCode Go monthly quota: 65\.0% remaining/);
-  assert.match(r.stdout, /3\.15%\/day/);
+  assert.match(r.stdout, /OpenCode Go monthly quota: 60\.0% remaining/);
+  assert.match(r.stdout, /2\.90%\/day/);
   assert.match(r.stdout, /-> green chain$/m);
 
   const calls = readCalls(callsFile);
@@ -1681,7 +1695,7 @@ test('integration: weekly quota cap forces red and Daily Free First even off-pea
   assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
 });
 
-test('integration: green zone with enough quota runs paid-first off-peak DeepSeek Go and records a snapshot', async (t) => {
+test('integration: green zone with enough quota runs Daily Free First off-peak DeepSeek Free and records a snapshot', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const statePath = path.join(dir, 'relay-usage-state.json');
@@ -1699,12 +1713,12 @@ test('integration: green zone with enough quota runs paid-first off-peak DeepSee
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
   assert.match(r.stdout, /burn rate 1\.50%\/day/);
-  assert.match(r.stdout, /-> green chain \(paid-first\)/);
+  assert.match(r.stdout, /-> green chain$/m);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.equal(coderRuns.length, 1);
-  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_GO);
+  assert.equal(coderRuns[0][coderRuns[0].indexOf('--provider') + 1], DEEPSEEK_FREE);
 
   const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   assert.ok(Array.isArray(saved));
@@ -2208,7 +2222,7 @@ function seedHydrogenUsage(file, sentTokens, atIso = '2026-12-21T00:00:00Z') {
   })}\n`);
 }
 
-test('integration: relay uses Hydrogen after DeepSeek Free when under the 24h soft cap', async (t) => {
+test('integration: relay uses Hydrogen after DeepSeek Free when under the daily 15:00 Bangkok soft cap', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const usageFile = path.join(dir, 'seed-usage.jsonl');
@@ -2230,18 +2244,18 @@ test('integration: relay uses Hydrogen after DeepSeek Free when under the 24h so
   assert.ok(!calls.some((a) => a.includes(DEEPSEEK_GO)), 'Paid Go not reached after Hydrogen succeeded');
 });
 
-test('integration: relay skips Hydrogen at the 24h soft cap and falls through to Paid Go', async (t) => {
+test('integration: relay skips Hydrogen at the daily 15:00 Bangkok soft cap and falls through to Paid Go', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const usageFile = path.join(dir, 'seed-usage.jsonl');
-  seedHydrogenUsage(usageFile, 4000000);
+  seedHydrogenUsage(usageFile, 500000);
   const r = await runRelay({
     args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
     cwd: dir, fakeBin, callsFile, stateFile,
     env: { BRIDGE_USAGE_LOG: usageFile, FAKE_PASEO_FAIL_CODER_RUNS: '1' }
   });
   assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-  assert.match(r.stdout + r.stderr, /hydrogen soft cap reached: 4000000 sent tokens in the last 24h >= 4000000/);
+  assert.match(r.stdout + r.stderr, /hydrogen soft cap reached: 500000 sent tokens since 15:00 Bangkok >= 500000/);
 
   const calls = readCalls(callsFile);
   const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
@@ -2253,7 +2267,7 @@ test('integration: relay skips Hydrogen at the 24h soft cap and falls through to
   assert.ok(!calls.some((a) => a.includes(HYDROGEN)), 'Hydrogen never passed to paseo at the cap');
 });
 
-test('integration: explicit --coder Hydrogen bypasses the 24h soft cap and an earlier quota mark', async (t) => {
+test('integration: explicit --coder Hydrogen bypasses the daily 15:00 Bangkok soft cap and an earlier quota mark', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
   const usageFile = path.join(dir, 'seed-usage.jsonl');
@@ -2363,7 +2377,7 @@ for (const [name, blockedUntil, runs, until] of [
   });
 }
 
-test('integration: free-state status and check report the Hydrogen 24h soft cap', async (t) => {
+test('integration: free-state status and check report the Hydrogen daily 15:00 Bangkok soft cap', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'free-state-hydrogen-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const usageFile = path.join(dir, 'bridge-usage.jsonl');
@@ -2373,12 +2387,12 @@ test('integration: free-state status and check report the Hydrogen 24h soft cap'
 
   const under = await runFreeState({ args: ['status'], cwd: dir, env });
   assert.equal(under.code, 0, under.stderr);
-  assert.match(under.stdout, /hydrogen: 1000 \/ 4000000 sent tokens \(24h, 1 requests\) AVAILABLE/);
+  assert.match(under.stdout, /hydrogen: 1000 \/ 500000 sent tokens \(since 15:00 Bangkok, 1 requests\) AVAILABLE/);
 
   const underJson = await runFreeState({ args: ['status', '--json'], cwd: dir, env });
   assert.equal(underJson.code, 0, underJson.stderr);
   assert.deepEqual(JSON.parse(underJson.stdout).hydrogen, {
-    provider: HYDROGEN, sentTokens: 1000, requests: 1, limit: 4000000, guarded: false
+    provider: HYDROGEN, sentTokens: 1000, requests: 1, limit: 500000, guarded: false
   });
 
   const available = await runFreeState({ args: ['check', '--provider', HYDROGEN], cwd: dir, env });
@@ -2388,12 +2402,12 @@ test('integration: free-state status and check report the Hydrogen 24h soft cap'
   seedHydrogenUsage(usageFile, 4100000, nowIso);
   const over = await runFreeState({ args: ['status'], cwd: dir, env });
   assert.equal(over.code, 0, over.stderr);
-  assert.match(over.stdout, /hydrogen: 4100000 \/ 4000000 sent tokens \(24h, 1 requests\) EXHAUSTED \(soft cap reached\)/);
+  assert.match(over.stdout, /hydrogen: 4100000 \/ 500000 sent tokens \(since 15:00 Bangkok, 1 requests\) EXHAUSTED \(soft cap reached\)/);
 
   const overJson = await runFreeState({ args: ['status', '--json'], cwd: dir, env });
   assert.equal(overJson.code, 0, overJson.stderr);
   assert.deepEqual(JSON.parse(overJson.stdout).hydrogen, {
-    provider: HYDROGEN, sentTokens: 4100000, requests: 1, limit: 4000000, guarded: true
+    provider: HYDROGEN, sentTokens: 4100000, requests: 1, limit: 500000, guarded: true
   });
 
   const exhausted = await runFreeState({ args: ['check', '--provider', HYDROGEN], cwd: dir, env });
@@ -2663,4 +2677,38 @@ test('integration: --help prints usage with examples', async (t) => {
   assert.match(r.stdout, /--code-only/);
   assert.match(r.stdout, /--title/);
   assert.match(r.stdout, /--review/);
+});
+
+test('integration: per-cwd lock rejects live concurrent coder with exit 3 and clears stale dead-pid lock', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-lock-test-'));
+  t.after(() => fs.rmSync(lockDir, { recursive: true, force: true }));
+  const hash = crypto.createHash('sha256').update(fs.realpathSync(dir)).digest('hex').slice(0, 16);
+  const hashRaw = crypto.createHash('sha256').update(path.resolve(dir)).digest('hex').slice(0, 16);
+  const lockFile = path.join(lockDir, `${hashRaw}.lock`);
+
+  // (a) Active lock with live pid -> exit 3, no paseo spawned
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, cwd: dir, title: 'live', startedAt: new Date().toISOString() }));
+  const blocked = await runRelay({
+    args: ['Create implemented.txt', '--code-only', '--cwd', dir],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { RELAY_LOCK_DIR: lockDir }
+  });
+  assert.equal(blocked.code, 3, `stdout:\n${blocked.stdout}\nstderr:\n${blocked.stderr}`);
+  assert.match(blocked.stderr, new RegExp(`another coder is already running for .* \\(pid ${process.pid}\\); do not start another coder`));
+  assert.equal(readCalls(callsFile).length, 0, 'paseo must not be spawned when lock is active');
+  if (hash !== hashRaw) assert.ok(true);
+
+  // (b) Stale lock with dead pid -> cleared and relay proceeds normally
+  const deadChild = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+  await new Promise((resolve) => deadChild.on('close', resolve));
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: deadChild.pid, cwd: dir, title: 'stale', startedAt: new Date().toISOString() }));
+  const proceeded = await runRelay({
+    args: ['Create implemented.txt', '--code-only', '--cwd', dir],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { RELAY_LOCK_DIR: lockDir }
+  });
+  assert.equal(proceeded.code, 0, `stdout:\n${proceeded.stdout}\nstderr:\n${proceeded.stderr}`);
+  assert.ok(readCalls(callsFile).some((a) => a[0] === 'run'), 'paseo ran after clearing stale lock');
+  assert.equal(fs.existsSync(lockFile), false, 'lockfile removed on clean exit');
 });

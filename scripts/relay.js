@@ -10,6 +10,7 @@
  * string); the binary comes from $PASEO_BIN (default `paseo`).
  */
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -24,7 +25,6 @@ const execFileAsync = promisify(execFile);
 const {
   USAGE,
   MONTHLY_RESERVE_PCT,
-  PAID_FIRST_PER_DAY_PCT,
   DEFAULT_CODER_FREE_FALLBACKS,
   parseArgs,
   extractPlan,
@@ -54,8 +54,8 @@ const {
   isFreeUsageLimitError,
   isEnterpriseQuotaError,
   CODER_HYDROGEN,
-  HYDROGEN_SOFT_CAP_TOKENS,
-  hydrogenUsage24h,
+  hydrogenUsageCycle,
+  hydrogenSoftCapTokens,
   shouldSoftGuardHydrogen,
   nextUtcMidnight,
   recordModelExhausted,
@@ -82,6 +82,7 @@ const PASEO_BIN = process.env.PASEO_BIN || 'paseo';
 let activeAgentId = null;
 let activeChild = null;
 let activeCwd = null;
+let activeLockFile = null;
 let stopping = false;
 
 function stopActiveAgentSync() {
@@ -104,8 +105,79 @@ process.on('SIGINT', () => {
   if (activeChild) {
     try { activeChild.kill('SIGKILL'); } catch { /* already gone */ }
   }
+  releaseCwdLock(activeLockFile);
+  activeLockFile = null;
   process.exit(130);
 });
+
+function cwdLockPath(cwd) {
+  const lockDir = process.env.RELAY_LOCK_DIR || path.join(os.tmpdir(), 'gemini-bridge-relay-locks');
+  const hash = crypto.createHash('sha256').update(cwd).digest('hex').slice(0, 16);
+  return { lockDir, lockFile: path.join(lockDir, `${hash}.lock`) };
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function acquireCwdLock({ cwd, title }) {
+  const { lockDir, lockFile } = cwdLockPath(cwd);
+  fs.mkdirSync(lockDir, { recursive: true });
+  const payload = JSON.stringify({
+    pid: process.pid,
+    cwd,
+    title: title || '',
+    startedAt: new Date().toISOString()
+  }) + '\n';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx');
+      try {
+        fs.writeFileSync(fd, payload, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return { acquired: true, lockFile };
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      let existing = null;
+      try {
+        existing = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      } catch {
+        existing = null;
+      }
+      const existingPid = existing && Number(existing.pid);
+      if (existingPid && isPidAlive(existingPid)) {
+        return { acquired: false, pid: existingPid, lockFile };
+      }
+      try { fs.unlinkSync(lockFile); } catch {}
+    }
+  }
+  let fallbackPid = 'unknown';
+  try {
+    const existing = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+    if (existing && existing.pid) fallbackPid = existing.pid;
+  } catch {}
+  return { acquired: false, pid: fallbackPid, lockFile };
+}
+
+function releaseCwdLock(lockFile) {
+  if (!lockFile) return;
+  try {
+    const existing = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+    if (existing && Number(existing.pid) === process.pid) {
+      fs.unlinkSync(lockFile);
+    }
+  } catch {
+    // already gone or unreadable
+  }
+}
 
 // --- small io helpers ------------------------------------------------------
 
@@ -573,7 +645,7 @@ function envPositiveNumber(name) {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-// Bridge usage log for the Hydrogen rolling 24h soft cap: BRIDGE_USAGE_LOG
+// Bridge usage log for the Hydrogen daily soft cap since 15:00 Bangkok: BRIDGE_USAGE_LOG
 // (0/off/false/no/none disables it) or usage.jsonl in the bridge's state folder.
 function bridgeUsageLogPath() {
   const override = process.env.BRIDGE_USAGE_LOG;
@@ -645,6 +717,13 @@ async function main(argv) {
     return 1;
   }
 
+  const lock = acquireCwdLock({ cwd, title: opts.title || opts.task });
+  if (!lock.acquired) {
+    console.error(`relay: another coder is already running for ${cwd} (pid ${lock.pid}); do not start another coder`);
+    return 3;
+  }
+  activeLockFile = lock.lockFile;
+  try {
   // In code-only mode stdout holds the report and nothing else.
   const note = opts.codeOnly ? console.error : console.log;
   let planner = null;
@@ -675,7 +754,6 @@ async function main(argv) {
   // 4. Code.
   if (!opts.coderExplicit && !opts.coderFallbackExplicit) {
     let zone = 'green';
-    let paidFirst = false;
     try {
       const resolved = await resolveQuota(cwd);
       const monthly = resolved ? resolved.monthly : null;
@@ -693,7 +771,6 @@ async function main(argv) {
         const days = daysUntil(monthly.resetsAt, now);
         const usablePct = Math.max(0, monthly.remainingPct - MONTHLY_RESERVE_PCT);
         const perDay = days > 0 ? usablePct / days : null;
-        paidFirst = zone === 'green' && perDay !== null && perDay >= PAID_FIRST_PER_DAY_PCT;
         const parts = [
           `[2/4] OpenCode Go monthly quota: ${monthly.remainingPct.toFixed(1)}% remaining`,
           `${days.toFixed(2)} day(s) until reset`
@@ -702,22 +779,21 @@ async function main(argv) {
         parts.push(`burn rate ${burnRate === null ? 'none' : `${burnRate.toFixed(2)}%/day`}`);
         parts.push(`weekly ${weekly ? `${weekly.remainingPct.toFixed(1)}% remaining` : 'unavailable'}`);
         parts.push(`${MONTHLY_RESERVE_PCT}% monthly reserve floor kept (usable ${usablePct.toFixed(1)}%)`);
-        note(`${parts.join(', ')} -> ${zone} chain${paidFirst ? ' (paid-first)' : ''}`);
+        note(`${parts.join(', ')} -> ${zone} chain`);
       } else {
         note('[2/4] OpenCode Go monthly quota unavailable; using time-based chain');
       }
     } catch (err) {
       note(`[2/4] OpenCode Go quota check failed (${err && err.message ? err.message : err}); using time-based chain`);
       zone = 'green';
-      paidFirst = false;
     }
-    const chain = coderChainForZone({ now, zone, paidFirst });
+    const chain = coderChainForZone({ now, zone });
     opts.coder = chain.coder;
     opts.coderFallback = chain.fallbacks.length ? chain.fallbacks[0] : null;
     opts.coderFallbacks = [...chain.fallbacks];
     if (isServerPlan(plan)) {
       opts.coder = CODER_EMBER;
-      opts.coderFallbacks = (paidFirst ? [chain.coder, ...chain.fallbacks] : chain.fallbacks)
+      opts.coderFallbacks = chain.fallbacks
         .filter((p) => p !== CODER_HYDROGEN && p !== CODER_EMBER);
       note(`[2/4] the plan works on a server; coding with ${shortModel(CODER_EMBER)}`);
     }
@@ -820,15 +896,15 @@ async function main(argv) {
       failures.push({ provider, skipped: true, error: new Error(skipReason) });
       continue;
     }
-    // Hydrogen soft cap: skip to Paid Go once the rolling 24h sent tokens
-    // reach the cap.
+    // Hydrogen soft cap: skip to Paid Go once the sent tokens since
+    // 15:00 Bangkok reach the daily cap.
     if (provider === CODER_HYDROGEN && !named) {
-      const usage = hydrogenUsage24h(readBridgeUsageLog(), now);
-      const limit = envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT') || HYDROGEN_SOFT_CAP_TOKENS;
+      const usage = hydrogenUsageCycle(readBridgeUsageLog(), now);
+      const limit = hydrogenSoftCapTokens(envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT'));
       const guard = shouldSoftGuardHydrogen({ sentTokens: usage.sentTokens, limit });
       if (guard.guarded) {
         const reason =
-          `hydrogen soft cap reached: ${guard.used} sent tokens in the last 24h >= ${guard.limit} ` +
+          `hydrogen soft cap reached: ${guard.used} sent tokens since 15:00 Bangkok >= ${guard.limit} ` +
           `(${usage.requests} requests); skipping Hydrogen to Paid Go overflow`;
         console.error(`relay: skipping ${provider}: ${reason}`);
         failures.push({ provider, skipped: true, error: new Error(reason) });
@@ -989,6 +1065,10 @@ async function main(argv) {
   await printSummary({ plannerId: planner.id, coderId: coder.id, verdict, planPath, cwd });
   if (opts.review && verdict !== 'APPROVED') return 1;
   return 0;
+  } finally {
+    releaseCwdLock(activeLockFile);
+    activeLockFile = null;
+  }
 }
 
 async function makePlan(opts, cwd) {
