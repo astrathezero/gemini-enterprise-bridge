@@ -1828,6 +1828,53 @@ function sendPromptToChrome(promptText, files = [], options = {}) {
   return dispatchPrompt(promptText, files, options).then((r) => pii.restoreAll(r.text));
 }
 
+/**
+ * Asks Gemini Enterprise vision to describe attached images before a tool-calling
+ * turn, so the text model gets their content even when attachments are not seen.
+ */
+async function describeImagesForToolTurn(imageFiles, opts = {}) {
+  if (!promptBuilder.visionPrereadEnabled()) return null;
+  if (opts.platform !== 'Gemini Enterprise') return null;
+  if (!Array.isArray(imageFiles) || imageFiles.length === 0) return null;
+
+  let visionLease = null;
+  try {
+    const hasOtherTab = liveTabsFor(opts.platform).some((t) => t !== opts.leasedTab);
+    let visionTab = opts.leasedTab;
+    if (hasOtherTab) {
+      try {
+        visionLease = await acquireTab(opts.platform, {
+          only: (t) => t !== opts.leasedTab && tabsForNewOn(opts.platform).includes(t),
+          missingMs: 2000,
+          label: 'vision'
+        });
+        visionTab = visionLease.tab;
+      } catch {
+        visionTab = opts.leasedTab;
+      }
+    }
+    const r = await dispatchPrompt(promptBuilder.VISION_PREREAD_PROMPT, imageFiles, {
+      thread: { mode: 'new' },
+      tab: visionTab,
+      strictTab: true,
+      platform: opts.platform,
+      modelId: opts.modelId,
+      desiredModel: opts.desiredModel || 'neon',
+      suppressModelLog: true,
+      wantSuggestions: false
+    });
+    const text = r && typeof r.text === 'string' ? r.text.trim() : '';
+    if (!text) return null;
+    console.log(`\x1b[36m[Bridge] vision pre-read: described ${imageFiles.length} image(s) (${text.length} chars)\x1b[0m`);
+    return text;
+  } catch (err) {
+    console.log(`\x1b[33m[Bridge] vision pre-read failed: ${(err && err.message) || err}\x1b[0m`);
+    return null;
+  } finally {
+    if (visionLease) visionLease.release();
+  }
+}
+
 function effectiveThreadMode(tab) {
   // An extension without thread support can only type into the open chat.
   const target = tab || getDefaultTab();
@@ -2158,6 +2205,23 @@ async function completeChatOnce(payload, options = {}) {
       const msg = `${platform}: conversation would reach ${wouldReach} chars (limit ${limits.maxChars}); starting a new thread with a compacted transcript (${rebuilt.dropped} messages left out, ${rebuilt.trimmed} tool results trimmed, ${rebuilt.text.length} chars)`;
       console.log(`\x1b[33m[Bridge] ${msg}\x1b[0m`);
       logActivity('system', { message: msg });
+    }
+
+    if (platform === 'Gemini Enterprise' && offeredTools.length > 0) {
+      const imageFiles = files.filter((f) => promptBuilder.isImageAttachment(f));
+      if (imageFiles.length > 0) {
+        const visionSummary = await describeImagesForToolTurn(imageFiles, {
+          platform,
+          leasedTab: lease.tab,
+          modelId,
+          desiredModel
+        });
+        if (visionSummary) {
+          const before = promptText.length;
+          promptText = promptBuilder.prependVisionSummary(promptText, visionSummary, imageFiles.length);
+          fullChars += promptText.length - before;
+        }
+      }
     }
 
     if (redactedSecretsCount) {

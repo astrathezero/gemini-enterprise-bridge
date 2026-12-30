@@ -2653,7 +2653,7 @@
     }
   }
 
-  function hasAttachmentInDOM() {
+  function countAttachmentsInDOM() {
     const selectors = [
       'uploader-file-preview',
       'gem-attachment',
@@ -2674,7 +2674,23 @@
       'button[aria-label*="ลบ" i]',
       'img[src*="blob:"]'
     ];
-    return selectors.some((sel) => Boolean(domQuery(sel)));
+    const scope =
+      domQuery('input-container') ||
+      domQuery('.input-area-container') ||
+      domQuery('ucs-search-bar') ||
+      domQuery('ucs-chat-input') ||
+      domQuery('form') ||
+      document;
+    const scopeRoot = scope.shadowRoot || scope;
+    const found = new Set();
+    for (const sel of selectors) {
+      for (const el of domQueryAll(sel, scopeRoot)) found.add(el);
+    }
+    return found.size;
+  }
+
+  function hasAttachmentInDOM() {
+    return countAttachmentsInDOM() > 0;
   }
 
   function isUploadInProgress() {
@@ -2781,7 +2797,7 @@
     inputElement.dispatchEvent(new Event('change', { bubbles: true, cancelable: true, composed: true }));
   }
 
-  function dispatchDragAndDrop(file) {
+  function dispatchDragAndDrop(file, countBefore = 0) {
     const targets = [
       currentAdapter.findInputBox(),
       domQuery('rich-textarea'),
@@ -2803,7 +2819,7 @@
         target.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, composed: true, dataTransfer: dt }));
         target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, composed: true, dataTransfer: dt }));
         target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, dataTransfer: dt }));
-        if (hasAttachmentInDOM()) break;
+        if (countAttachmentsInDOM() > countBefore) break;
       } catch {}
     }
   }
@@ -2847,6 +2863,7 @@
       if (!file) continue;
 
       try {
+        const countBefore = countAttachmentsInDOM();
         if (socket && socket.readyState === 1) {
           socket.send(
             JSON.stringify({
@@ -2892,13 +2909,13 @@
         await bridgeSleep(800);
 
         // Method 2: Drag & drop fallback if not visible in DOM
-        if (!hasAttachmentInDOM()) {
-          dispatchDragAndDrop(file);
+        if (countAttachmentsInDOM() <= countBefore) {
+          dispatchDragAndDrop(file, countBefore);
           await bridgeSleep(600);
         }
 
         // Method 3: Clipboard paste fallback for images
-        if (!hasAttachmentInDOM() && file.type.startsWith('image/')) {
+        if (countAttachmentsInDOM() <= countBefore && file.type.startsWith('image/')) {
           dispatchClipboardPaste(file);
           await bridgeSleep(600);
         }
@@ -2906,7 +2923,7 @@
         // Method 4: Wait for upload progress to settle
         const uploadStart = Date.now();
         while (Date.now() - uploadStart < 25000) {
-          if (hasAttachmentInDOM() && !isUploadInProgress()) {
+          if (countAttachmentsInDOM() > countBefore && !isUploadInProgress()) {
             await bridgeSleep(500);
             break;
           }
