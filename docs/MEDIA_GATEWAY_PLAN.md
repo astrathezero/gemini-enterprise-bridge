@@ -495,7 +495,7 @@ Ledger รวมข้อมูล 2 แหล่ง:
 #### 5.3.1 หลักการ Drain
 
 - Free profiles ถูกใช้ก่อนสำหรับงาน 1K เพื่อสงวน AI Plus ไว้ให้งาน 2K native
-- ทุก profile ใช้แบบ round-robin/least-used ภายในกลุ่มเดียวกัน และข้าม profile ที่ `needs_login` หรือถูก lock
+- ภายในกลุ่มเดียวกันใช้ทีละ profile จนโควตาหมดก่อนเปลี่ยน (ตัวที่เหลือน้อยสุดแต่ยังพอไปก่อน) และข้าม profile ที่ `needs_login` หรือถูก lock
 - ห้ามใช้ paid overage หรือ AI Credits แม้ทุก pool จะหมด
 
 #### 5.3.2 1K: `nano-banana-3` หรือ `image-auto`

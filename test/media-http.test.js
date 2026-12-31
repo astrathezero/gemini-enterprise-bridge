@@ -693,6 +693,82 @@ test('POST /v1/videos/generations marks blocked_paid_action without deducting cr
   assert.equal(ledger.getQuotaSummary().profiles.free1.flow_credits, 50);
 });
 
+test('video jobs and their files survive a gateway restart', async (t) => {
+  const { ledger, dir } = makeLedger(t);
+  seedFree(ledger);
+  const filePath = path.join(dir, 'clip.mp4');
+  fs.writeFileSync(filePath, 'clip-bytes');
+  const outcomes = [
+    async () => ({ video: { path: filePath, mime_type: 'video/mp4', duration: 8 } }),
+    async () => {
+      const err = new Error('not downloaded');
+      Object.assign(err, { status: 502, code: 'download_failed', details: { project_url: 'https://flow.example/p' } });
+      throw err;
+    },
+    () => new Promise(() => {}) // still being made when the gateway stops
+  ];
+  const worker = makeWorker({ generateVideo: () => outcomes.shift()() });
+  const before = await startGateway(t, { ledger, workerClient: worker });
+  const ids = [];
+  for (let i = 0; i < 4; i += 1) {
+    const res = await request(before.baseUrl, 'POST', '/v1/videos/generations', {
+      prompt: 'A simple geometric test pattern',
+      resolution: '360p'
+    });
+    ids.push(res.json.id);
+    if (i < 2) await waitForVideoStatus(before.baseUrl, res.json.id);
+  }
+  // One at a time: the fourth job waits for the third and must not look like it is being made.
+  const waiting = await Promise.all(
+    ids.slice(2).map(async (id) => (await request(before.baseUrl, 'GET', `/v1/videos/${id}`)).json.status)
+  );
+  assert.deepEqual(waiting, ['generating', 'queued']);
+  assert.equal(worker.calls.generateVideo.length, 3);
+
+  const after = await startGateway(t, { ledger, workerClient: worker });
+  const [done, lost, cut] = await Promise.all(
+    ids.map(async (id) => (await request(after.baseUrl, 'GET', `/v1/videos/${id}`)).json)
+  );
+  assert.deepEqual([done.status, done.duration], ['completed', 8]);
+  const file = await request(after.baseUrl, 'GET', new URL(done.video_url).pathname);
+  assert.equal(file.buffer.toString(), 'clip-bytes');
+  assert.deepEqual([lost.error.code, lost.error.project_url], ['download_failed', 'https://flow.example/p']);
+  assert.deepEqual([cut.status, cut.error.code], ['failed', 'gateway_restarted']);
+});
+
+test('a probe waits for the running Flow job, and a queued image whose caller left is never made', async (t) => {
+  const { ledger } = makeLedger(t);
+  seedFree(ledger);
+  let finishFirst;
+  const firstDone = new Promise((resolve) => (finishFirst = resolve));
+  const worker = makeWorker({
+    generate: async () => {
+      await firstDone;
+      return { data: [{ b64_json: 'x' }] };
+    }
+  });
+  const { baseUrl } = await startGateway(t, { ledger, workerClient: worker });
+  const image = { model: 'flow/nano-banana-3', prompt: 'A simple geometric test pattern' };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+  const first = request(baseUrl, 'POST', '/v1/images/generations', image);
+  await settle();
+  const leaving = http.request(`${baseUrl}/v1/images/generations`, { method: 'POST' });
+  leaving.on('error', () => {});
+  leaving.end(JSON.stringify(image));
+  await settle();
+  leaving.destroy();
+  const probe = request(baseUrl, 'POST', '/v1/media/probe', {});
+  await settle();
+  const whileBusy = [worker.calls.generate.length, worker.calls.probe.length];
+  finishFirst(); // before any assert, so that a failure does not leave the server open
+
+  assert.equal((await first).status, 200);
+  assert.equal((await probe).status, 200);
+  assert.deepEqual(whileBusy, [1, 0]);
+  assert.deepEqual([worker.calls.generate.length, worker.calls.probe.length], [1, 1]);
+});
+
 test('GET /v1/videos/unknown returns 404 not_found', async (t) => {
   const { ledger } = makeLedger(t);
   const { baseUrl } = await startGateway(t, { ledger });

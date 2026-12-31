@@ -354,12 +354,6 @@ test('image-auto / nano-banana-3 1K drains Free Flow, then paid Flow, then Gemin
   assert.ok(gemini.every((candidate) => candidate.platform === 'gemini_web' && candidate.pool === 'gemini:compute_5h'));
   assert.equal(gemini[gemini.length - 1].profile, 'plus_1', 'active chat profile comes last');
 
-  // Round-robin tie breaker rotates equal free profiles across calls.
-  const freshRouter = makeRouter(ledger);
-  const firstPick = freshRouter.selectCandidates({ model: 'nano-banana-3' }, NOW)[0].profile;
-  const secondPick = freshRouter.selectCandidates({ model: 'nano-banana-3' }, NOW)[0].profile;
-  assert.notEqual(firstPick, secondPick);
-
   // Drain all Free Flow NB3 1K pools.
   for (const name of ['acct_free_1', 'default', 'free_2']) {
     ledger.markExhausted({ profile: name, pool: 'flow:nb3_1k', reason: 'test_drain', nowMs: NOW });
@@ -991,7 +985,7 @@ test('getModelsCatalog includes Flow video models with summed ready video credit
   assert.deepEqual(veo.remaining_capacity.credit_cost, { default: 10, AI_ULTRA: 5 });
 });
 
-test('planVideoCandidates drains Free video credits first, skips insufficient pools, and orders by credits', (t) => {
+test('planVideoCandidates drains Free video credits first, skips insufficient pools, and finishes one account before the next', (t) => {
   const { ledger } = makeLedger(t);
   syncSixProfileScenario(ledger);
   const router = makeRouter(ledger);
@@ -1002,7 +996,7 @@ test('planVideoCandidates drains Free video credits first, skips insufficient po
   );
   assert.deepEqual(
     candidates.map((candidate) => candidate.profile),
-    ['acct_free_1', 'default', 'free_2', 'plus_1', 'plus_2']
+    ['acct_free_1', 'default', 'free_2', 'plus_2', 'plus_1']
   );
   assert.ok(candidates.slice(0, 3).every((candidate) => candidate.plan === 'FREE'));
   assert.ok(candidates.every((candidate) => candidate.estimated_credits === 10));
@@ -1089,9 +1083,9 @@ test('generateVideo deducts credits on success and retries the next candidate on
     NOW
   );
   assert.equal(fallbackCalls.length, 1);
-  assert.equal(fallbackCalls[0].profile, 'acct_free_1');
+  assert.equal(fallbackCalls[0].profile, 'default'); // already started on, so used up first
   assert.equal(fallback.routing.credits_spent, 15);
-  assert.equal(fallback.routing.credits_remaining, 35);
+  assert.equal(fallback.routing.credits_remaining, 25);
 });
 
 test('generateVideo never retries or deducts credits on 403 blocked_paid_action or 422 safety_filtered', async (t) => {
@@ -1122,6 +1116,134 @@ test('generateVideo never retries or deducts credits on 403 blocked_paid_action 
     assert.equal(ledger.getQuotaSummary(NOW).profiles.acct_free_1.flow_credits, 50);
     assert.equal(ledgerstateVideoSuccessCount(ledger), 0);
   }
+});
+
+test('generateVideo makes one video at a time across all accounts', async (t) => {
+  const { ledger } = makeLedger(t);
+  syncSixProfileScenario(ledger);
+  let running = 0;
+  const log = [];
+  const router = makeRouter(ledger, {
+    async generateVideo({ profile }) {
+      running += 1;
+      log.push(`${profile} running ${running}`);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      running -= 1;
+      if (profile === 'acct_free_1') throw new MediaGatewayError('drift', { status: 502 });
+      return {};
+    }
+  });
+  const job = { model: 'flow/veo-3.1-lite', duration: 8, prompt: 'test' };
+  await Promise.allSettled(
+    ['acct_free_1', 'default'].map((profile) =>
+      router.generateVideo({ ...job, profile }, undefined, () => log.push(`${profile} starts`))
+    )
+  );
+  // The second one waits, and still runs after the first one failed.
+  assert.deepEqual(log, [
+    'acct_free_1 starts',
+    'acct_free_1 running 1',
+    'default starts',
+    'default running 1'
+  ]);
+});
+
+test('images finish one account before the next, and skip one with too few left', async (t) => {
+  const { ledger } = makeLedger(t);
+  syncSixProfileScenario(ledger);
+  const router = makeRouter(ledger, { generate: async () => ({}) });
+  const make = async (n) =>
+    (await router.generate({ model: 'image-auto', prompt: 'test', n }, NOW)).routing.profile;
+
+  const used = [];
+  for (let i = 0; i < 21; i += 1) used.push(await make(1)); // a Free account makes 20 a day
+  assert.deepEqual(new Set(used.slice(0, 20)), new Set(['acct_free_1']));
+  assert.equal(used[20], 'default');
+
+  for (let i = 0; i < 4; i += 1) await make(4); // default: 17 used, 3 left
+  assert.equal(await make(4), 'free_2');
+  assert.equal(await make(1), 'default', 'the started account is still finished first');
+
+  const gemini = () => router.selectCandidates({ model: 'gemini-web/nano-banana-3' }, NOW)[0].profile;
+  assert.equal(gemini(), gemini(), 'Gemini Web stays on one account too');
+});
+
+test('images and videos share one Flow queue across all accounts; Gemini Web does not wait for it', async (t) => {
+  const { ledger } = makeLedger(t);
+  syncSixProfileScenario(ledger);
+  let running = 0;
+  const log = [];
+  const work = (kind) => async ({ platform }) => {
+    if (platform === 'gemini_web') {
+      log.push('gemini');
+      return {};
+    }
+    running += 1;
+    log.push(`${kind} running ${running}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    running -= 1;
+    if (kind === 'video') throw new MediaGatewayError('drift', { status: 502 });
+    return {};
+  };
+  const router = makeRouter(ledger, { generate: work('image'), generateVideo: work('video') });
+  await Promise.allSettled([
+    router.generate({ model: 'image-auto', prompt: 'test' }),
+    router.generateVideo({ model: 'flow/veo-3.1-lite', duration: 8, prompt: 'test' }),
+    router.generate({ model: 'flow/nano-banana-2.1', prompt: 'test' }),
+    router.generate({ model: 'gemini-web/nano-banana-3', prompt: 'test' })
+  ]);
+  assert.deepEqual(log, ['gemini', 'image running 1', 'video running 1', 'image running 1']);
+});
+
+test('generateVideo pauses video after an unusual activity refusal and never moves to another account', async (t) => {
+  const { ledger } = makeLedger(t);
+  syncSixProfileScenario(ledger);
+  const calls = [];
+  const worker = {
+    async generateVideo(payload) {
+      calls.push(payload.profile);
+      throw new MediaGatewayError('refused', {
+        status: 503,
+        code: 'unusual_activity',
+        details: { google_code: 'PUBLIC_ERROR_UNUSUAL_ACTIVITY' }
+      });
+    }
+  };
+  const router = makeRouter(ledger, worker);
+  const job = { model: 'flow/veo-3.1-lite', duration: 8, prompt: 'test' };
+
+  // The second job is already queued behind the first when the refusal arrives.
+  const results = await Promise.allSettled([router.generateVideo(job), router.generateVideo(job)]);
+  assert.deepEqual(results.map((r) => r.reason.code), ['unusual_activity', 'video_on_hold']);
+  assert.deepEqual(calls, ['acct_free_1']);
+
+  assert.throws(() => router.planVideoCandidates(job), { code: 'video_on_hold', status: 503 });
+  assert.throws(() => router.planVideoCandidates({ ...job, profile: 'acct_free_1' }), { code: 'video_on_hold' });
+  assert.throws(() => router.planVideoCandidates({ ...job, profile: 'default' }), { code: 'video_on_hold' });
+
+  const reloaded = new MediaQuotaLedger({ filePath: ledger.filePath });
+  assert.equal(reloaded.getQuotaSummary().profiles.acct_free_1.video_hold.reason, 'PUBLIC_ERROR_UNUSUAL_ACTIVITY');
+  assert.equal(reloaded.getVideoHold(null, Date.now() + 25 * 60 * 60 * 1000), null);
+});
+
+test('generateVideo stores the real Flow balance the worker read, on success and on failure', async (t) => {
+  const { ledger } = makeLedger(t);
+  syncSixProfileScenario(ledger);
+  const job = { model: 'flow/veo-3.1-lite', duration: 8, prompt: 'test', profile: 'acct_free_1' };
+
+  const ok = await makeRouter(ledger, {
+    generateVideo: async () => ({ credits_spent: 10, flow_credits: 20 })
+  }).generateVideo(job);
+  assert.equal(ok.routing.credits_remaining, 20);
+  assert.equal(ledger.getQuotaSummary().profiles.acct_free_1.flow_credits, 20);
+
+  const empty = makeRouter(ledger, {
+    async generateVideo() {
+      throw new MediaGatewayError('no credits', { status: 429, code: 'quota_exhausted', details: { flow_credits: 0 } });
+    }
+  });
+  await assert.rejects(() => empty.generateVideo(job), { status: 429 });
+  assert.equal(ledger.getQuotaSummary().profiles.acct_free_1.flow_credits, 0);
 });
 
 function ledgerstateVideoSuccessCount(ledger) {
