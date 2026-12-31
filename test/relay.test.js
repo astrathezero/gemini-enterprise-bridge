@@ -13,6 +13,7 @@ const {
   DEFAULT_CODER_FREE_FALLBACKS,
   CODER_HYDROGEN,
   HYDROGEN_SOFT_CAP_TOKENS,
+  HYDROGEN_SKIP_PER_DAY_PCT,
   hydrogenCycleStart,
   hydrogenUsageCycle,
   hydrogenSoftCapTokens,
@@ -395,6 +396,59 @@ test('coderChainForZone: Daily Free First for every zone (red, yellow, green)', 
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green' }), coderChainForTime(OFF_PEAK_NOW));
   assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green' }), coderChainForTime(PEAK_NOW));
   assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW }), coderChainForTime(OFF_PEAK_NOW));
+
+  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'green', skipHydrogen: true }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [DEEPSEEK_GO, EMBER_GO]
+  });
+  assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'green', skipHydrogen: true }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [EMBER_GO, DEEPSEEK_GO]
+  });
+  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'red', skipHydrogen: true }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [EMBER_GO, DEEPSEEK_GO]
+  });
+  assert.deepEqual(coderChainForZone({ now: OFF_PEAK_NOW, zone: 'yellow', skipHydrogen: true }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [DEEPSEEK_GO]
+  });
+  assert.deepEqual(coderChainForZone({ now: PEAK_NOW, zone: 'yellow', skipHydrogen: true }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [EMBER_GO]
+  });
+});
+
+test('coderChainFor: skips Hydrogen in green zone when usable monthly perDay > 3.5%', () => {
+  assert.equal(HYDROGEN_SKIP_PER_DAY_PCT, 3.5);
+  const highQuota = { remainingPct: 73, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW };
+  assert.deepEqual(coderChainFor({ now: OFF_PEAK_NOW, quota: highQuota }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [DEEPSEEK_GO, EMBER_GO]
+  });
+  assert.deepEqual(coderChainFor({ now: PEAK_NOW, quota: highQuota }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: [EMBER_GO, DEEPSEEK_GO]
+  });
+  // Boundary: 72% -> 70 / 20 = 3.5%/day, not strictly greater than 3.5, keeps Hydrogen.
+  assert.deepEqual(
+    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 72, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
+    {
+      coder: DEEPSEEK_FREE,
+      fallbacks: chainFallbacks([DEEPSEEK_GO, EMBER_GO])
+    }
+  );
+  assert.deepEqual(coderChainFor({ now: OFF_PEAK_NOW, quota: null }), {
+    coder: DEEPSEEK_FREE,
+    fallbacks: chainFallbacks([DEEPSEEK_GO, EMBER_GO])
+  });
+  assert.deepEqual(
+    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 28, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
+    {
+      coder: DEEPSEEK_FREE,
+      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
+    }
+  );
 });
 
 test('parseArgs: time-dependent defaults for injected off-peak and on-peak instants', () => {
@@ -1611,6 +1665,40 @@ test('integration: green monthly quota runs Daily Free First on peak: DeepSeek F
     coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
     [DEEPSEEK_FREE, HYDROGEN, EMBER_GO, DEEPSEEK_GO]
   );
+});
+
+test('integration: green monthly quota above 3.5%/day skips Hydrogen off-peak and on-peak', async (t) => {
+  for (const [label, nowIso, resetsAt, expectedPaid] of [
+    ['off-peak', OFF_PEAK_NOW.toISOString(), QUOTA_RESET_20D_AFTER_DEFAULT_NOW, DEEPSEEK_GO],
+    ['peak', PEAK_NOW.toISOString(), '2027-01-10T02:00:00Z', EMBER_GO]
+  ]) {
+    const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+    const bridge = await startFakeBridge(t);
+    const r = await runRelay({
+      args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes', '--coder-free-fallbacks', 'off'],
+      cwd: dir, fakeBin, callsFile, stateFile,
+      env: {
+        RELAY_NOW_ISO: nowIso,
+        FAKE_PASEO_USAGE_JSON: JSON.stringify(monthlyQuotaFixture(80, resetsAt)),
+        RELAY_USAGE_STATE_FILE: path.join(dir, 'relay-usage-state.json'),
+        FAKE_PASEO_FAIL_CODER_RUNS: '1'
+      }
+    });
+    assert.equal(r.code, 0, `${label} stdout:
+${r.stdout}
+stderr:
+${r.stderr}`);
+    assert.match(r.stdout, /-> green chain \(Hydrogen skipped\)/, label);
+
+    const calls = readCalls(callsFile);
+    const coderRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
+    assert.deepEqual(
+      coderRuns.map((a) => a[a.indexOf('--provider') + 1]),
+      [DEEPSEEK_FREE, expectedPaid],
+      label
+    );
+    assert.ok(!calls.some((a) => a.includes(HYDROGEN)), `${label}: Hydrogen never called`);
+  }
 });
 
 test('integration: green monthly quota below 3.0%/day keeps Daily Free First with DeepSeek Free first', async (t) => {
