@@ -21,6 +21,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const access = require('../lib/access');
+const { MB, readJson } = require('../lib/http-body');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const STARTED_AT = Date.now();
@@ -121,34 +123,12 @@ function serveStatic(res, relPath, cacheControl) {
   return true;
 }
 
-function readBody(req, limitBytes = 2 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on('data', (chunk) => {
-      size += chunk.length;
-      if (size > limitBytes) {
-        reject(new Error('Payload too large'));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
-}
-
 async function handlePrompt(req, res) {
-  let payload;
-  try {
-    payload = JSON.parse((await readBody(req)) || '{}');
-  } catch (err) {
-    return json(res, 400, { error: { message: err.message } });
-  }
-
-  const text = typeof payload.text === 'string' ? payload.text.trim() : '';
-  if (!text) return json(res, 400, { error: { message: 'text is required' } });
+  // The panel takes files up to 20 MB, a third more as base64.
+  const payload = await readJson(req, 30 * MB);
+  const files = Array.isArray(payload.files) ? payload.files : [];
+  const text = (typeof payload.text === 'string' && payload.text.trim()) || (files.length ? 'Please inspect and analyze this file.' : '');
+  if (!text) return json(res, 400, { error: { message: 'text or a file is required' } });
 
   const state = ctx.getState();
   if (!state.connected) {
@@ -162,7 +142,11 @@ async function handlePrompt(req, res) {
 
   const started = Date.now();
   try {
-    const responseText = await ctx.sendPrompt(text, payload.files || [], { platform: payload.platform, modelId: payload.model });
+    const responseText = await ctx.sendPrompt(text, files, {
+      platform: payload.platform,
+      modelId: payload.model,
+      localFiles: access.isLocalRequest(req)
+    });
     const elapsedMs = Date.now() - started;
     ctx.logActivity('prompt', {
       source: 'pwa',
@@ -178,13 +162,7 @@ async function handlePrompt(req, res) {
 }
 
 async function handleOpenTab(req, res) {
-  let payload = {};
-  try {
-    payload = JSON.parse((await readBody(req)) || '{}');
-  } catch (err) {
-    payload = {};
-  }
-
+  const payload = await readJson(req, MB);
   const state = ctx.getState();
   const platform = payload.platform || state.platform || 'Gemini';
   const sent = ctx.openTab(platform);
@@ -226,6 +204,7 @@ function handleEvents(req, res) {
 
 function handle(req, res, pathname) {
   if (!ctx) return false;
+  const answer = (handler) => handler(req, res).catch((err) => json(res, err.status || 500, { error: { message: err.message } }));
 
   // API surface
   if (pathname === '/api/status' && req.method === 'GET') {
@@ -234,12 +213,12 @@ function handle(req, res, pathname) {
   }
 
   if (pathname === '/api/prompt' && req.method === 'POST') {
-    handlePrompt(req, res);
+    answer(handlePrompt);
     return true;
   }
 
   if (pathname === '/api/open-tab' && req.method === 'POST') {
-    handleOpenTab(req, res);
+    answer(handleOpenTab);
     return true;
   }
 

@@ -42,9 +42,7 @@
     "openai-proxy",
     "anthropic-proxy",
     "pwa",
-    "paseo",
-    "termux",
-    "system1"
+    "paseo"
   ],
   "repository": {
     "type": "git",

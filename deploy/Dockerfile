@@ -16,8 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install production Node dependencies into a dedicated path so bind-mounting
 # repository source files into /app never shadows container node_modules.
 WORKDIR /opt/bridge-deps
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund
 
 WORKDIR /app
 

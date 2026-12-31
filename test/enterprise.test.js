@@ -2136,6 +2136,24 @@ test('content.js is not ready on an Enterprise page without an input box and rej
   }
 });
 
+test('content.js sends no prompt when an attachment cannot be read', async () => {
+  const h = createContentHarness();
+  try {
+    await waitFor(() => h.sentOverWs.some((m) => m.type === 'HELLO'));
+    await h.getWs().onmessage({
+      data: JSON.stringify({
+        type: 'PROMPT', id: 'p-file', text: 'What is in it?', safeMode: false, thread: { mode: 'current' },
+        files: [{ name: 'a.png', type: 'image/png', data: '' }]
+      })
+    });
+    const error = h.sentOverWs.find((m) => m.type === 'ERROR' && m.id === 'p-file');
+    assert.match(error && error.message, /Attachment 1 has no readable content/);
+    assert.equal(h.sentOverWs.some((m) => m.type === 'RESPONSE'), false);
+  } finally {
+    h.cleanup();
+  }
+});
+
 test('content.js BRIDGE_PING reports platform/ready/input/busy/unsent/pageError/title/url/lastActivityAt and tracks activity', async () => {
   const h = createContentHarness();
   try {

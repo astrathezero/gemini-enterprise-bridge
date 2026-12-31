@@ -64,12 +64,6 @@ flowchart TD
 
     CLI --- Core
 
-    subgraph Phone [Optional: Phone System 1 via ADB :8000]
-        Risk[Safety Filter /risk]
-        Prune[Token Pruner /prune]
-    end
-
-    CLI <-->|Optional Offload| Phone
     CLI <-->|WebSocket ws://localhost:8765| Ext[Chrome Extension content.js + markdown.js]
 
     subgraph Browsers [Active Chrome Tabs / PWA]
@@ -163,6 +157,18 @@ npm run service:uninstall   # remove the service (logs and env file are kept)
 - Install creates it from [`scripts/service/service.env.example`](scripts/service/service.env.example) if it is missing, and never overwrites an existing one. The example sets `BRIDGE_TOOL_DESC_CHARS=200` and `BRIDGE_PARAM_DESC_CHARS=60` (instead of 500 and 120) to shorten the first prompt of a thread.
 - The file is read each time the bridge starts. After editing it, run `npm run service:restart`.
 - Set `GEMINI_BRIDGE_ENV_FILE` to use a file somewhere else.
+
+**Who can connect.** The bridge has no password, so choose one of two modes with `BRIDGE_HOST` (in the env file for the service, or as an environment variable for `node cli.js`):
+
+| Mode | Setting | Who gets in |
+|---|---|---|
+| Local only (default) | `BRIDGE_HOST=127.0.0.1` | Programs on this machine, and SSH tunnels to it |
+| Every IP address | `BRIDGE_HOST=0.0.0.0` | Anyone who can reach the machine: Wi-Fi, LAN, VPN. Use it only on a network you trust, or behind a firewall |
+
+In both modes:
+- Web pages of other sites are refused; only the control panel, pages on `localhost`, browser extensions and the webchats themselves may talk to the bridge.
+- Only programs on this machine may attach a file by its path. Others send the content (a `data:` URL or an upload).
+- The Chrome extension must run on the same machine as the bridge.
 
 **Good to know.**
 - The macOS install records the absolute path of `node` (from `command -v node`, or `NODE_BIN`). After you switch Node versions (nvm/Homebrew), run `npm run service:install` again.
@@ -888,7 +894,7 @@ Attach local PDFs, images, spreadsheets, archives, or code files directly to act
 
 - **Interactive CLI:** `gemini-bridge> /upload ./report.pdf Summarize the key findings`
 - **HTTP upload:** `curl -F "file=@./photo.png" "http://localhost:8765/upload?prompt=Describe+this"` (or stage via `POST /v1/files` / `POST /upload`)
-- **OpenAI API:** Pass `extra_body={"files": ["/path/to/data.csv"]}` or standard multimodal `image_url` data URLs
+- **OpenAI API:** Pass `extra_body={"files": ["/path/to/data.csv"]}` (paths only from programs on the bridge's own machine) or standard multimodal `image_url` data URLs. A file the bridge cannot read, or a web address, fails with a 400 that says which attachment
 - **Anthropic API:** Pass base64 `image` content blocks in `messages`
 - **Control Panel PWA:** Attach files directly in the web console
 - **Staged-upload caps:** Files staged in memory (`POST /v1/files` / `POST /upload`) expire after **1 hour**, with at most **50 files** and **200 MB** total retained — the oldest staged files are evicted first, so a long-running bridge cannot grow without bound.
@@ -901,9 +907,6 @@ Attach local PDFs, images, spreadsheets, archives, or code files directly to act
 - Ready-to-run `LocalOpenAIAgentConfig` example in [`examples/antigravity_agent.py`](examples/antigravity_agent.py).
 - Bundled `/hydrogen` slash command skill in [`skills/hydrogen/`](skills/hydrogen/) (`cp -r skills/hydrogen/* ~/.gemini/config/skills/hydrogen/`).
 
-### Android Pocket Server Offload (Oorty / Laya)
-Optionally offload System 1 log pruning (`/prune`) and destructive-command risk gating (`/risk`) to an Android phone running [Oorty](https://github.com/Sednium-Technologies/OORTY) (Laya server on port `8000`) or Termux (`bash phone-bridge/termux_setup.sh`), bridged via USB with `bash phone-bridge/adb_connect.sh`. If no phone server is reachable, the bridge bypasses it with zero delay.
-
 ---
 
 ## CLI Flags & Environment Variables
@@ -911,7 +914,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 ### CLI Flags (`node cli.js [options]`)
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-p, --port <number>` | `8765` | HTTP proxy, PWA, and WebSocket server port |
+| `-p, --port <number>` | `8765` | HTTP proxy, PWA, and WebSocket server port. For another port, tell the extension too: on `chrome://extensions` open its service worker console, run `chrome.storage.local.set({ port: 9000 })`, then reload the extension and the webchat tabs |
 | `--safe` | enabled | Enable humanized pacing and jitter delays |
 | `--fast` | off | Disable safety pacing delays (same as `BRIDGE_FAST=1`) |
 | `--thread-mode <mode>` | `auto` | Conversation mapping: `auto`, `new`, or `current` |
@@ -923,7 +926,7 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` / `WS_PORT` | `8765` | Server port (overridden by `--port`) |
-| `BRIDGE_HOST` / `HOST` | _(all)_ | Bind interface (e.g. `0.0.0.0` in Docker) |
+| `BRIDGE_HOST` / `HOST` | `127.0.0.1` | Who can connect: `127.0.0.1` only this machine, `0.0.0.0` every IP address (the Docker image sets this) |
 | `BRIDGE_FAST` | `0` (safe pacing on) | Set `1` to disable humanized pacing/jitter delays (same as `--fast`) |
 | `BRIDGE_NO_REPL` | `0` | Set `1` to disable interactive CLI prompt (same as `--no-repl`) |
 | `BRIDGE_DEFAULT_PLATFORM` | _(unset)_ | Default tab for unqualified model IDs (`Gemini`, `Gemini Enterprise`, `ChatGPT`, `Claude`) |
@@ -955,7 +958,6 @@ Optionally offload System 1 log pruning (`/prune`) and destructive-command risk 
 | `BRIDGE_QUOTA_COOLDOWN_MS` | until the daily reset | After a Gemini Enterprise daily-quota error (HTTP 429 `quota_exceeded`), send nothing to that account for this many ms (`0` = keep sending). By default the pause ends when the quota resets, at midnight Pacific time |
 | `BRIDGE_SUGGESTIONS` | `question` | Gemini Enterprise follow-up chips after an answer: `question` (default, a `question` tool call when the harness offers one), `text` (plain list appended to the reply), or `off` |
 | `BRIDGE_SUGGESTIONS_WAIT_MS` | `2500` | How long to wait for the follow-up chips to render after an answer (clamped to `0`–`10000` ms) |
-| `PHONE_ENDPOINT` | `http://localhost:8000` | Optional Oorty/Laya phone offload URL |
 | `PASEO_BIN` | `paseo` | Paseo executable path used by `npm run relay` |
 | `RELAY_FREE_STATE_FILE` | `~/.cache/relay/opencode-free-state.json` | Persisted free-pool exhaustion (until 00:00 UTC, 07:00 Bangkok) and calibration state for `npm run relay`; written only on a real `Free usage limit reached` error |
 | `RELAY_OPENCODE_STATS_JSON` | `opencode stats --days 0 --models --cost --json` | Raw stats output for the relay soft guard (80% of the calibrated limit); empty or `{}` disables it |
@@ -1040,12 +1042,15 @@ npm run usage -- --file /path/to/usage.jsonl --json      # explicit log file, ma
 ```text
 ├── cli.js                    # HTTP/WebSocket server, OpenAI & Anthropic proxy, interactive CLI
 ├── tools.js                  # Local CLI tool runner (run_command, read_file, write_file)
-├── lib/                      # 18 modules:
+├── lib/                      # Modules:
+│   ├── access.js             # Who may connect: local only or every IP address, and which web pages
 │   ├── accounts.js           # Which account a tab is signed in to; which tabs may take a request
 │   ├── anthropic.js          # Anthropic Messages API translator & SSE serializer
 │   ├── blocked.js            # Blocked-prompt audit store (blocked/ in the state folder, mode 0600, newest 200)
 │   ├── busywait.js           # Busy-tab waiting policy (BRIDGE_BUSY_WAIT_MS)
 │   ├── compact.js            # Oversized-transcript compaction (PROMPT_TOO_LARGE recovery)
+│   ├── free-state.js         # State files shared by the relay and npm run free-state
+│   ├── http-body.js          # Reads request bodies, with size limits
 │   ├── pii.js                # Masks personal data (Thai IDs/accounts, Luhn cards, e-mails, phones, US SSNs); store that puts every hidden value back
 │   ├── prompt.js             # Prompt builder (script & protocol styles, delta prompts, composition breakdown)
 │   ├── quota.js              # Accounts out of daily quota, and until when
@@ -1062,11 +1067,10 @@ npm run usage -- --file /path/to/usage.jsonl --json      # explicit log file, ma
 ├── chrome-extension/         # MV3 extension (manifest.json, background.js, content.js, markdown.js, enterprise-main.js)
 ├── deploy/                   # Always-on Docker + noVNC headless container (Dockerfile, compose, scripts)
 ├── pwa/                      # Installable Control Panel server & static assets
-├── scripts/                  # relay.js, usage-report.js (npm run usage), make-pwa-icons.js, ask_hydrogen.py
+├── scripts/                  # relay.js, usage-report.js (npm run usage), make-pwa-icons.js
 │   ├── usage-report.js       # Usage report by day/quota window/composition (--days, --platform, --by-source, --file, --json)
 │   └── service/              # Background service: launch.js, macos/ (launchd), windows/ (Scheduled Task)
 ├── test/                     # About 560 unit & integration tests (node:test)
-├── phone-bridge/             # Optional Android Termux / ADB offload scripts
 ├── skills/hydrogen/          # Google Antigravity /hydrogen skill
 └── examples/                 # Antigravity SDK integration example
 ```

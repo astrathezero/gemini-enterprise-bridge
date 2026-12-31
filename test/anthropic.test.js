@@ -715,6 +715,8 @@ test('anthropic errors: 503 overloaded_error with the routing message, 400 inval
   assert.deepEqual(await countRes.json(), { input_tokens: 3 });
 });
 
-
-
-
+test('an attached document has the same name every turn, so the conversation is recognised', () => {
+  const block = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' } };
+  const { messages } = anthropic.anthropicToOpenAI({ model: 'm', messages: [{ role: 'user', content: [block] }] });
+  assert.equal(messages[0].content[0].file.name, 'document.pdf');
+});

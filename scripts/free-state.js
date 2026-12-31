@@ -14,10 +14,6 @@
  * sessions read - so every consumer sees the same time-bounded limits.
  */
 
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-
 const {
   activeFreeExhaustions,
   clearFreeExhaustion,
@@ -34,7 +30,7 @@ const {
   recordPoolExhausted,
   shouldSoftGuardHydrogen
 } = require('../lib/relay');
-const { statePath } = require('../lib/statedir');
+const { freeStateFilePath, loadFreeState, writeFreeState, envPositiveNumber, readBridgeUsageLog } = require('../lib/free-state');
 
 const HELP = `Usage: npm run free-state -- <command> [options]
 
@@ -71,41 +67,8 @@ Env:
 const VALUE_FLAGS = new Set(['--provider', '--pool', '--scope', '--until', '--reason']);
 const BOOL_FLAGS = new Set(['--json', '--all', '--help', '-h']);
 
-function stateFilePath() {
-  const override = process.env.RELAY_FREE_STATE_FILE;
-  if (override && override.trim()) return override;
-  return path.join(os.homedir(), '.cache', 'relay', 'opencode-free-state.json');
-}
-
-// Same bridge usage log resolution as relay: BRIDGE_USAGE_LOG
-// (0/off/false/no/none disables) or usage.jsonl in the bridge's state folder.
-function bridgeUsageLogPath() {
-  const override = process.env.BRIDGE_USAGE_LOG;
-  if (override !== undefined && override !== null && String(override).trim() !== '') {
-    if (/^(0|off|false|no|none)$/i.test(String(override).trim())) return null;
-    return path.resolve(String(override).trim());
-  }
-  return statePath('usage.jsonl');
-}
-
-function envPositiveNumber(name) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : null;
-}
-
 function hydrogenStatus(now = new Date()) {
-  const file = bridgeUsageLogPath();
-  let raw = '';
-  if (file) {
-    try {
-      raw = fs.readFileSync(file, 'utf8');
-    } catch {
-      raw = '';
-    }
-  }
-  const usage = hydrogenUsageCycle(raw, now);
+  const usage = hydrogenUsageCycle(readBridgeUsageLog(), now);
   const limit = envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT') || HYDROGEN_SOFT_CAP_TOKENS;
   const guard = shouldSoftGuardHydrogen({ sentTokens: usage.sentTokens, limit });
   return {
@@ -120,35 +83,6 @@ function hydrogenStatus(now = new Date()) {
 function hydrogenLine(hydrogen) {
   const state = hydrogen.guarded ? 'EXHAUSTED (soft cap reached)' : 'AVAILABLE';
   return `hydrogen: ${hydrogen.sentTokens} / ${hydrogen.limit} sent tokens (since 15:00 Bangkok, ${hydrogen.requests} requests) ${state}`;
-}
-
-function emptyFreeState() {
-  return { exhaustedPools: {}, calibration: {} };
-}
-
-function loadFreeState(file) {
-  try {
-    const raw = fs.readFileSync(file, 'utf8').trim();
-    if (!raw) return emptyFreeState();
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return emptyFreeState();
-    return {
-      ...parsed,
-      exhaustedPools: parsed.exhaustedPools && typeof parsed.exhaustedPools === 'object'
-        ? parsed.exhaustedPools
-        : {},
-      calibration: parsed.calibration && typeof parsed.calibration === 'object'
-        ? parsed.calibration
-        : {}
-    };
-  } catch {
-    return emptyFreeState();
-  }
-}
-
-function writeFreeState(file, state) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
 }
 
 function parseOptions(argv) {
@@ -200,7 +134,7 @@ function modelLine(entry) {
 }
 
 function runStatus(opts) {
-  const file = stateFilePath();
+  const file = freeStateFilePath();
   const active = activeFreeExhaustions(loadFreeState(file));
   const hydrogen = hydrogenStatus(new Date(active.now));
   if (opts.json) {
@@ -226,7 +160,7 @@ function runMark(opts) {
   if (!['auto', 'pool', 'model'].includes(scope)) {
     throw new Error(`mark: --scope must be auto, pool, or model (got "${opts.scope}")`);
   }
-  const file = stateFilePath();
+  const file = freeStateFilePath();
   let state = loadFreeState(file);
   const now = new Date();
   const reason = opts.reason || '';
@@ -273,7 +207,7 @@ function exhaustionWindow(state, provider, now) {
 function runCheck(opts) {
   const provider = opts.provider;
   if (!provider) throw new Error('check: --provider is required');
-  const state = loadFreeState(stateFilePath());
+  const state = loadFreeState(freeStateFilePath());
   const now = new Date();
   if (!isModelExhausted(state, provider, now)) {
     if (provider === CODER_HYDROGEN) {
@@ -297,7 +231,7 @@ function runClear(opts) {
   if (!opts.all && !opts.pool && !opts.provider) {
     throw new Error('clear: pass --pool, --provider, or --all');
   }
-  const file = stateFilePath();
+  const file = freeStateFilePath();
   const state = loadFreeState(file);
   const next = clearFreeExhaustion(state, {
     pool: opts.pool || null,

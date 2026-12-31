@@ -31,9 +31,11 @@ const { TabPool, ThreadLocks } = require('./lib/tabpool');
 const accounts = require('./lib/accounts');
 const { QuotaPauses } = require('./lib/quota');
 const { statePath } = require('./lib/statedir');
+const access = require('./lib/access');
+const { readBody, readJson } = require('./lib/http-body');
 const { MediaQuotaLedger } = require('./lib/media-quota');
 const { MediaRouter, createHttpWorkerClient } = require('./lib/media-router');
-const { createMediaHttpHandler } = require('./lib/media-http');
+const { createMediaHttpHandler, parseMultipartForm } = require('./lib/media-http');
 const redactSecrets = redactModule.redactSecrets;
 const isRedactEnabled = redactModule.isRedactEnabled;
 
@@ -132,115 +134,81 @@ function stageFile(fileId, f) {
   pruneStagedFiles(f.stagedAt);
 }
 
-function resolveFileItem(item, index = 1) {
+/** The file at a path or file:// URL as an attachment; null when there is none. */
+function readLocalFile(value) {
+  let candidate = value.replace(/^file:\/\//, '');
+  if (candidate.startsWith('~')) candidate = path.join(process.env.HOME || '', candidate.slice(1));
+  const resolved = path.resolve(process.cwd(), candidate);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return null;
+  const buffer = fs.readFileSync(resolved);
+  return { name: path.basename(resolved), type: getMimeType(resolved), data: buffer.toString('base64'), size: buffer.length };
+}
+
+function extensionFor(mime) {
+  return (Object.keys(MIME_MAP).find((k) => MIME_MAP[k] === mime) || '.bin').slice(1);
+}
+
+function base64Size(data) {
+  return Math.round((data.length * 3) / 4);
+}
+
+const DATA_URL_RE = /^data:([^;,]+)[^,]*;base64,(.*)$/s;
+// A leading slash is a path, except the one every base64 JPEG starts with.
+const RAW_BASE64_RE = /^(?:\/9j\/|[A-Za-z0-9+])[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * One attachment of a request as { name, type, data (base64), size }. Fails
+ * with 400 when its content cannot be had: the webchat would answer about a
+ * file it never got. `localFiles` allows paths on this machine.
+ */
+function resolveFileItem(item, index = 1, localFiles = false) {
   if (!item) return null;
   pruneStagedFiles();
+  const fail = (why) => new BridgeError(`Attachment ${index}: ${why}`, 400, 'invalid_request_error');
+  const fromPath = (value) => {
+    if (!localFiles) throw fail('file paths are only accepted from this machine; send the content as a data: URL.');
+    return readLocalFile(value);
+  };
 
   // Staged file reference by ID (e.g. file-...)
-  if (typeof item === 'string' && stagedFiles.has(item)) {
-    return stagedFiles.get(item);
-  }
-  if (typeof item === 'object' && item.file_id && stagedFiles.has(item.file_id)) {
-    return stagedFiles.get(item.file_id);
-  }
+  const stagedId = typeof item === 'string' ? item : item.file_id;
+  if (stagedId && stagedFiles.has(stagedId)) return stagedFiles.get(stagedId);
 
-  // 1. If item is a string
   if (typeof item === 'string') {
-    const trimmed = item.trim();
-
-    // Data URL
-    if (trimmed.startsWith('data:')) {
-      const match = trimmed.match(/^data:([^;]+);base64,(.*)$/s);
-      if (match) {
-        const mime = match[1];
-        const ext = Object.keys(MIME_MAP).find((k) => MIME_MAP[k] === mime) || '.bin';
-        const rawExt = ext.startsWith('.') ? ext.slice(1) : ext;
-        return {
-          name: `upload_${Date.now()}_${index}.${rawExt}`,
-          type: mime,
-          data: match[2],
-          size: Math.round((match[2].length * 3) / 4)
-        };
-      }
+    const value = item.trim();
+    const dataUrl = value.match(DATA_URL_RE);
+    if (dataUrl) {
+      return { name: `upload_${Date.now()}_${index}.${extensionFor(dataUrl[1])}`, type: dataUrl[1], data: dataUrl[2], size: base64Size(dataUrl[2]) };
     }
-
-    // Local file path or file:// URL
-    let candidatePath = trimmed;
-    if (candidatePath.startsWith('file://')) {
-      candidatePath = candidatePath.replace(/^file:\/\//, '');
+    if (/^https?:/i.test(value)) throw fail('the bridge does not download web addresses; send the content as a data: URL.');
+    const compact = value.replace(/\s+/g, '');
+    const isBase64 = compact.length % 4 === 0 && RAW_BASE64_RE.test(compact);
+    const file = localFiles || !isBase64 ? fromPath(value) : null;
+    if (file) return file;
+    if (isBase64) {
+      return { name: `binary_${Date.now()}_${index}.bin`, type: 'application/octet-stream', data: compact, size: base64Size(compact) };
     }
-    if (candidatePath.startsWith('~')) {
-      candidatePath = path.join(process.env.HOME || '', candidatePath.slice(1));
-    }
-    const resolvedPath = path.resolve(process.cwd(), candidatePath);
-    if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
-      const buffer = fs.readFileSync(resolvedPath);
-      return {
-        name: path.basename(resolvedPath),
-        type: getMimeType(resolvedPath),
-        data: buffer.toString('base64'),
-        size: buffer.length,
-        path: resolvedPath
-      };
-    }
-
-    // Raw base64 string
-    return {
-      name: `binary_${Date.now()}_${index}.bin`,
-      type: 'application/octet-stream',
-      data: trimmed,
-      size: Math.round((trimmed.length * 3) / 4)
-    };
+    throw fail('no such file, and not a data: URL or base64 content.');
   }
 
-  // 2. If item is an object
-  if (typeof item === 'object') {
-    const itemPath = item.path || item.filepath || item.file_path;
-    if (itemPath) {
-      let candidate = itemPath;
-      if (candidate.startsWith('file://')) candidate = candidate.replace(/^file:\/\//, '');
-      if (candidate.startsWith('~')) candidate = path.join(process.env.HOME || '', candidate.slice(1));
-      const resolved = path.resolve(process.cwd(), candidate);
-      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
-        const buffer = fs.readFileSync(resolved);
-        return {
-          name: item.name || path.basename(resolved),
-          type: item.type || item.mime || getMimeType(resolved),
-          data: buffer.toString('base64'),
-          size: buffer.length,
-          path: resolved
-        };
-      }
-    }
-
-    let base64Data = item.data || item.base64 || item.content || '';
-    let mimeType = item.type || item.mime || item.mimeType || 'application/octet-stream';
-    let fileName = item.name || item.filename || `file_${Date.now()}_${index}`;
-
-    if (typeof base64Data === 'string' && base64Data.startsWith('data:')) {
-      const m = base64Data.match(/^data:([^;]+);base64,(.*)$/s);
-      if (m) {
-        if (!item.type && !item.mime) mimeType = m[1];
-        base64Data = m[2];
-      }
-    }
-
-    if (base64Data) {
-      if (!fileName.includes('.')) {
-        const ext = Object.keys(MIME_MAP).find((k) => MIME_MAP[k] === mimeType) || '.bin';
-        const rawExt = ext.startsWith('.') ? ext.slice(1) : ext;
-        fileName = `${fileName}.${rawExt}`;
-      }
-      return {
-        name: fileName,
-        type: mimeType,
-        data: base64Data,
-        size: item.size || Math.round((base64Data.length * 3) / 4)
-      };
-    }
+  let data = item.data || item.base64 || item.content || '';
+  let type = item.type || item.mime || item.mimeType;
+  let name = item.name || item.filename;
+  const itemPath = item.path || item.filepath || item.file_path;
+  if (typeof itemPath === 'string' && (localFiles || !data)) {
+    const file = fromPath(itemPath);
+    if (file) return { ...file, name: name || file.name, type: type || file.type };
   }
-
-  return null;
+  if (typeof data !== 'string' || !data) throw fail('it has no readable content.');
+  const dataUrl = data.match(DATA_URL_RE);
+  if (dataUrl) {
+    type = type || dataUrl[1];
+    data = dataUrl[2];
+  }
+  type = type || 'application/octet-stream';
+  name = name || `file_${Date.now()}_${index}`;
+  if (!name.includes('.')) name = `${name}.${extensionFor(type)}`;
+  return { name, type, data, size: item.size || base64Size(data) };
 }
 
 // CLI Argument Parsing
@@ -271,7 +239,9 @@ OPTIONS:
   -h, --help            Show this help manual
 
 ENVIRONMENT:
-  BRIDGE_HOST               Host interface to bind (default: Node default / all interfaces)
+  BRIDGE_HOST               who may connect (the bridge has no password):
+                              127.0.0.1  only this machine (default)
+                              0.0.0.0    every IP address
   BRIDGE_NO_REPL            Set 1 to disable interactive CLI prompt (same as --no-repl)
   BRIDGE_DEFAULT_PLATFORM   platform for model ids that name none (Gemini,
                             Gemini Enterprise, ChatGPT, Claude); used when a
@@ -402,8 +372,8 @@ if (portArgIndex !== -1 && args[portArgIndex + 1]) {
 }
 
 const WS_PORT = configuredPort;
-const BIND_HOST = process.env.BRIDGE_HOST || process.env.HOST || undefined;
-const PHONE_ENDPOINT = process.env.PHONE_ENDPOINT || 'http://localhost:8000';
+const BIND_HOST = process.env.BRIDGE_HOST || process.env.HOST || '127.0.0.1';
+const LOCAL_ONLY = access.isLoopbackName(BIND_HOST);
 
 function readArg(name) {
   const i = args.indexOf(name);
@@ -877,46 +847,31 @@ function isTextualAttachment(file) {
 }
 
 /**
- * Redacts secrets inside textual attachments resolved for dispatch (their
- * data is base64; plaintext payloads are redacted as-is). Binary files are
- * never touched. Returns the number of secrets replaced.
+ * Hides secrets and, where masking is on, personal data in the textual ones
+ * of these resolved attachments. Returns the number of secrets replaced.
  */
-function redactResolvedTextFiles(files) {
-  if (!isRedactEnabled()) return 0;
+function redactResolvedTextFiles(files, platform) {
   let total = 0;
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    if (!isTextualAttachment(file) || typeof file.data !== 'string' || !file.data) continue;
+  files.forEach((file, i) => {
+    if (!isTextualAttachment(file) || typeof file.data !== 'string' || !file.data) return;
     const compact = file.data.replace(/\s+/g, '');
-    if (/^[A-Za-z0-9+/]+={0,2}$/.test(compact) && compact.length % 4 === 0) {
-      let decoded;
-      try {
-        decoded = Buffer.from(file.data, 'base64').toString('utf8');
-      } catch {
-        continue;
-      }
-      if (decoded.includes('\0')) continue;
-      const r = redactSecrets(decoded);
-      if (r.count) {
-        // Drop the source path: dispatchPrompt re-resolves objects with a
-        // path by reading the file again, which would undo the redaction.
-        const { path: _path, filepath: _filepath, file_path: _filePath, ...rest } = file;
-        files[i] = {
-          ...rest,
-          data: Buffer.from(r.text, 'utf8').toString('base64'),
-          size: Buffer.byteLength(r.text, 'utf8')
-        };
-        total += r.count;
-      }
-    } else {
-      const r = redactSecrets(file.data);
-      if (r.count) {
-        const { path: _path, filepath: _filepath, file_path: _filePath, ...rest } = file;
-        files[i] = { ...rest, data: r.text, size: Buffer.byteLength(r.text, 'utf8') };
-        total += r.count;
-      }
+    const isBase64 = /^[A-Za-z0-9+/]+={0,2}$/.test(compact) && compact.length % 4 === 0;
+    const bytes = Buffer.from(file.data, isBase64 ? 'base64' : 'utf8');
+    // Text in an older encoding (e.g. Thai Windows-874) keeps its bytes.
+    const encoding = bytes.toString('utf8').includes('\uFFFD') ? 'latin1' : 'utf8';
+    const before = bytes.toString(encoding);
+    if (before.includes('\0')) return;
+    let after = before;
+    if (isRedactEnabled()) {
+      const r = redactSecrets(before);
+      after = r.text;
+      total += r.count;
     }
-  }
+    if (pii.isPiiMaskEnabled(platform)) after = pii.maskPii(after).text;
+    if (after === before) return;
+    const hidden = Buffer.from(after, encoding);
+    files[i] = { ...file, data: isBase64 ? hidden.toString('base64') : after, size: hidden.length };
+  });
   return total;
 }
 
@@ -973,6 +928,8 @@ const tabPool = new TabPool({
   isBusy: (tab) => !!tabInFlight(tab) || (tab.busyUntil && tab.busyUntil > Date.now())
 });
 const threadLocks = new ThreadLocks();
+/** Every platform numbers its conversations from thread-1. */
+const lockKey = (platform, thread) => `${platform}/${thread.id}`;
 
 /** Leases a tab of `platform` for one request; see lib/tabpool.js. */
 async function acquireTab(platform, options = {}) {
@@ -1332,6 +1289,7 @@ function removeTab(ws) {
 // panel can ask it to open or focus a webchat tab. One per browser: every
 // account runs in a browser of its own. The newest is last.
 const controllerSockets = new Set();
+const EXTENSION_MESSAGES = new Set(['HELLO', 'STATUS', 'FOCUS', 'DIAG_RESULT', 'BG_PING', 'RESPONSE', 'ERROR', 'EXTENSION_BG']);
 const openControllers = () => [...controllerSockets].filter((ws) => ws.readyState === 1);
 
 function requestExtensionTab(platform) {
@@ -1443,6 +1401,7 @@ function totalQueueDepth() {
 }
 
 async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
+  const attached = (Array.isArray(files) ? files : [files]).map((f, i) => resolveFileItem(f, i + 1, options.localFiles)).filter(Boolean);
   // Resolve the platform first (like completeChat does), then lease one of
   // its tabs: two requests never share a tab, however they arrive (HTTP,
   // Anthropic, PWA, uploads, WS), and requests run side by side when the
@@ -1450,15 +1409,18 @@ async function sendPromptToChromeQueued(promptText, files = [], options = {}) {
   const selection = await waitForResolvedTab({ modelId: options.modelId, platformHint: options.platform }, TAB_WAIT_MS);
   if (!selection.tab) throw selection.explicit ? notConnectedError(selection.platform) : notConnectedError();
   const platform = selection.platform || options.platform;
+  // Hidden like the one message of an API request.
+  const text = promptBuilder.buildFullPrompt([{ role: 'user', content: String(promptText || '') }], { platform });
+  redactResolvedTextFiles(attached, platform);
   // Raw prompts type into whatever chat the tab has open, so they get a
   // tab of their own like any other request; prefer one holding no
   // conversation the bridge may continue.
   const lease = await acquireTabForNew(platform, { label: 'raw prompt' });
   logAccountInUse(platform, lease.tab, { mode: 'current' });
   try {
-    const text = await sendPromptToChrome(promptText, files, { ...options, platform, tab: lease.tab, strictTab: true });
+    const reply = await sendPromptToChrome(text, attached, { ...options, platform, tab: lease.tab, strictTab: true });
     lease.tab.currentThreadId = null;
-    return text;
+    return reply;
   } catch (err) {
     // Raw prompts have no failed usage line, but a quota failure still
     // closes/logs the platform's quota window here.
@@ -1509,50 +1471,6 @@ const CLI_TOOLS = [
   }
 ];
 
-/**
- * Checks phone System 1 microservice with ultra-short timeout and zero-crash fallback
- */
-function queryPhoneSystem1(pathEndpoint, payload) {
-  return new Promise((resolve) => {
-    try {
-      const data = JSON.stringify(payload);
-      const url = new URL(pathEndpoint, PHONE_ENDPOINT);
-      const req = http.request(
-        url,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(data)
-          },
-          timeout: 400
-        },
-        (res) => {
-          let body = '';
-          res.on('data', (chunk) => (body += chunk));
-          res.on('end', () => {
-            try {
-              resolve(JSON.parse(body));
-            } catch {
-              resolve(null);
-            }
-          });
-        }
-      );
-
-      req.on('error', () => resolve(null));
-      req.on('timeout', () => {
-        req.destroy();
-        resolve(null);
-      });
-      req.write(data);
-      req.end();
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
 let pendingDiagResolver = null;
 let pendingDiagWs = null;
 
@@ -1580,11 +1498,6 @@ function requestBrowserDiag() {
   });
 }
 
-function getBrowserSocket() {
-  const tab = getDefaultTab();
-  return tab && tab.ws && tab.ws.readyState === 1 ? tab.ws : null;
-}
-
 /**
  * Resolves the tab a request belongs to, waiting briefly for it to
  * (re)connect after a page navigation. An explicitly named platform with no
@@ -1601,11 +1514,6 @@ async function waitForResolvedTab({ modelId, platformHint } = {}, timeoutMs = TA
     if (selection.tab) return selection;
   }
   return selection;
-}
-
-async function waitForBrowserSocket(timeoutMs = 15000, options = {}) {
-  const selection = await waitForResolvedTab(options, timeoutMs);
-  return selection.tab ? selection.tab.ws : null;
 }
 
 /**
@@ -1648,13 +1556,13 @@ function notConnectedError(platform) {
 }
 
 function settlePending(id, fn, fromWs) {
-  const p = id ? pendingsById.get(id) : [...pendingsById.values()][0];
+  const p = pendingsById.get(id);
   if (!p) return false;
   if (fromWs) {
     const fromTab = tabsBySocket.get(fromWs);
     // A reply is only accepted from the platform the prompt went to; after a
     // navigation the same platform answers on a fresh socket with the same id.
-    if (fromTab && p.platform && fromTab.platform !== p.platform) return false;
+    if (!fromTab || (p.platform && fromTab.platform !== p.platform)) return false;
   }
   pendingsById.delete(p.id);
   clearTimeout(p.timer);
@@ -1781,8 +1689,6 @@ async function dispatchPrompt(
 ) {
   const resolvedDesired = resolveDesiredModel({ modelId, desiredModel }, modelId);
   const desired = resolvedDesired ? resolvedDesired.variant : null;
-  const filesArray = Array.isArray(files) ? files : files ? [files] : [];
-  const resolvedFiles = filesArray.map((f, idx) => resolveFileItem(f, idx + 1)).filter(Boolean);
 
   let target = isLiveRecord(tab) ? tab : null;
   if (!target && tab && strictTab) {
@@ -1853,8 +1759,8 @@ async function dispatchPrompt(
           type: 'PROMPT',
           id,
           text: promptText,
-          files: resolvedFiles,
-          images: resolvedFiles,
+          files,
+          images: files,
           safeMode: isSafeMode,
           thread,
           ...(effectiveDesired ? { desiredModel: effectiveDesired.variant } : {}),
@@ -2001,6 +1907,524 @@ async function completeChat(payload, options = {}) {
   }
 }
 
+/** The request leaves its saved conversation and goes on in a new one. */
+function leaveConversation(turn) {
+  const { platform, desiredModel, keys } = turn.plan;
+  turn.plan = { mode: 'new', platform, desiredModel, keys };
+  turn.thread = { mode: 'new' };
+  if (turn.releaseThread) turn.releaseThread();
+  turn.releaseThread = null;
+}
+
+/** Fails with 429 before a tab is leased or anything typed, and again after a wait: the quota may have run out meanwhile. */
+function stopWhenOutOfQuota({ platform, plan }) {
+  throwIfQuotaStops(platform, plan.mode === 'continue' ? plan.thread : null);
+}
+
+/** A client that hung up while it waited for a tab gets nothing typed for it. */
+function stopWhenClientLeft({ options }) {
+  if (options.clientLeft && options.clientLeft()) throw new BridgeError('The client closed the connection.', 499, 'client_closed');
+}
+
+/** Picks the conversation of this request, locks it when it is continued, and leases a tab for it. */
+async function leaseForTurn(turn) {
+  const { options, platform, messages, offeredTools } = turn;
+  for (;;) {
+    turn.plan = planConversation(platform, messages, offeredTools, turn.resolvedDesired);
+    // Another request is writing into this conversation: wait for it to
+    // record its reply, then plan again against the new state.
+    if (turn.plan.mode === 'continue' && threadLocks.isLocked(lockKey(platform, turn.plan.thread))) {
+      await threadLocks.wait(lockKey(platform, turn.plan.thread));
+      continue;
+    }
+    break;
+  }
+  // Tool outputs an earlier policy block made the bridge leave out of this
+  // conversation. The harness still resends them, so every transcript
+  // rebuilt for a new thread leaves them out again.
+  turn.leftOutIds = new Set((turn.plan.mode === 'continue' && turn.plan.thread.leftOut) || []);
+  turn.activeMessages = turn.leftOutIds.size ? withhold.leaveOutToolResults(messages, turn.leftOutIds).messages : messages;
+  // Tool outputs a prompt block can be about: the ones this conversation has
+  // not accepted yet. Null (every one) when no conversation is continued.
+  turn.unacceptedIds = turn.plan.mode === 'continue' ? new Set(withhold.toolResultIds(turn.plan.newMessages)) : null;
+  turn.savedThread = turn.plan.mode === 'continue' ? turn.plan.thread : null;
+  // The harness answered that this conversation goes on in another account.
+  if (options.moveAccount && turn.savedThread) leaveConversation(turn);
+  stopWhenOutOfQuota(turn);
+  if (turn.plan.mode === 'continue') {
+    turn.releaseThread = threadLocks.take(lockKey(platform, turn.plan.thread));
+    // A conversation with no known URL can only be continued in the tab
+    // that still shows it; if no tab does, start over with the full transcript.
+    if (!turn.plan.thread.url) {
+      const threadId = turn.plan.thread.id;
+      if (liveTabsFor(platform).some((t) => t.currentThreadId === threadId)) {
+        try {
+          turn.lease = await acquireTab(platform, { only: (t) => t.currentThreadId === threadId, label: threadId });
+        } catch (err) {
+          if (err.status !== 503) throw err;
+        }
+      }
+      if (!turn.lease) leaveConversation(turn);
+    }
+  }
+  if (!turn.lease && turn.plan.mode === 'continue') {
+    try {
+      turn.lease = await acquireTabForThread(platform, turn.plan.thread);
+    } catch (err) {
+      if (err.status !== 503 || !liveTabsFor(platform).length) throw err;
+      // Its account is not open any more (signed in to another one, browser
+      // closed). Any other account only gets a "no permission" page.
+      console.log(
+        `\x1b[33m[Bridge] ${turn.plan.thread.id} belongs to ${accounts.loginLabel(turn.plan.thread)}, which no open tab can reach; starting a new thread\x1b[0m`
+      );
+      leaveConversation(turn);
+    }
+  }
+  if (!turn.lease) turn.lease = await acquireTabForNew(platform, { label: turn.plan.mode });
+  stopWhenOutOfQuota(turn);
+  stopWhenClientLeft(turn);
+  logAccountInUse(platform, turn.lease.tab, turn.plan);
+}
+
+/** The full prompt for these messages, as a new thread gets it. */
+function buildTranscript(turn, msgs) {
+  const { platform, toolStyle, toolChoice, offeredTools } = turn;
+  return promptBuilder.buildFullPrompt(msgs, {
+    tools: offeredTools,
+    toolChoice,
+    toolDoc: TOOL_DOC,
+    collectFile: null,
+    platform,
+    toolStyle,
+    style: toolStyle,
+    onBreakdown: () => {},
+    onRedact: () => {}
+  });
+}
+
+/** The same, shortened to about `budget` characters. */
+function buildCompacted(turn, budget, sourceMessages = turn.activeMessages) {
+  const { limits } = turn;
+  const c = compact.compactMessages(sourceMessages, { budgetChars: budget, toolResultChars: limits.toolResultChars });
+  return { text: buildTranscript(turn, c.messages), ...c };
+}
+
+/** Keeps the prompts of a blocked request, to find out what the policy did not like. */
+function saveBlockedPrompts(turn, err, prompts) {
+  const { options, modelId, policyBlocks } = turn;
+  const file = blockedPrompts.save({
+    source: options.source || 'unknown',
+    platform: turn.logPlatform,
+    model: (typeof modelId === 'string' && modelId) || null,
+    servedModel: turn.logServedModel || (turn.lease && turn.lease.tab && turn.lease.tab.model) || null,
+    thread: turn.logThread || { mode: turn.logPlanMode || 'current' },
+    reasons: Array.isArray(err.answerSkippedReasons) ? err.answerSkippedReasons : Array.isArray(err.reasons) ? err.reasons : [],
+    prompts,
+    attempts: policyBlocks
+  });
+  if (file) console.log(`\x1b[33m[Bridge] blocked prompt saved: ${file}\x1b[0m`);
+}
+
+/** Types the prompt into the leased tab and waits for the answer. */
+async function sendOnce(turn) {
+  const { modelId, platform, toolStyle, desiredModel, files, typedPrompts, policyBlocks } = turn;
+  stopWhenClientLeft(turn);
+  const startedAt = Date.now();
+  try {
+    const r = await dispatchPrompt(turn.promptText, files, {
+      thread: turn.thread,
+      tab: turn.lease.tab,
+      strictTab: true,
+      platform,
+      toolStyle,
+      modelId,
+      desiredModel,
+      suppressModelLog: true,
+      wantSuggestions: turn.mainSuggestions
+    });
+    turn.mainSuggestions = false;
+    typedPrompts.push(turn.promptText);
+    // A refusal sentence in place of an answer is the same block as an
+    // ERROR frame: raise it here so the retry below sees both.
+    throwIfPolicyRefusal(r.text, r.platform || platform);
+    return r;
+  } catch (err) {
+    const typed = !isTabBusyError(err) && !isNoAccessError(err);
+    if (typed) turn.mainSuggestions = false;
+    if (typed && !typedPrompts.includes(turn.promptText)) typedPrompts.push(turn.promptText);
+    if (err && err.type === 'content_policy') {
+      err.elapsedMs =
+        Number.isFinite(err.elapsedMs) && err.elapsedMs >= 0 ? err.elapsedMs : Date.now() - startedAt;
+      policyBlocks.push({ elapsedMs: err.elapsedMs, partialReply: typeof err.partialReply === 'string' ? err.partialReply : null });
+    }
+    throw err;
+  }
+}
+
+/**
+ * Switch this request to a new thread carrying the full transcript
+ * built from `msgs` (plus `extra` text at the end).
+ */
+function switchToNewThread(turn, msgs, extra = '') {
+  const { limits } = turn;
+  let builtText = buildTranscript(turn, msgs);
+  let builtMessages = msgs;
+  if (limits.maxChars > 0 && builtText.length > limits.maxChars) {
+    const compacted = buildCompacted(turn, limits.compactChars, msgs);
+    builtText = compacted.text;
+    builtMessages = compacted.messages;
+  }
+  turn.activeMessages = builtMessages;
+  leaveConversation(turn);
+  turn.promptText = builtText + extra;
+  turn.fullChars = turn.promptText.length;
+  turn.logPlanMode = 'new';
+  turn.logThread = { mode: 'new', id: null, url: null };
+}
+
+/**
+ * Reply text on the page before a block proves the model had started
+ * answering: the prompt itself passed.
+ */
+const sawReplyText = (err) => typeof err.partialReply === 'string' && err.partialReply.trim().length > 0;
+
+/**
+ * Last resort for a prompt that stays blocked: whatever trips the policy
+ * is not something the bridge recognises, so resend once without the tool
+ * outputs this conversation has not accepted yet. Otherwise the harness
+ * resends the rejected content with every later message and the session
+ * never gets past it. Rethrows `blocked` when there is nothing to leave out.
+ */
+async function retryWithoutNewOutputs(turn, blocked, extra = '') {
+  const { platform, messages, leftOutIds, unacceptedIds, typedPrompts } = turn;
+  const policyRetry = redactModule.policyRetrySettings();
+  if (!withhold.withholdEnabled() || sawReplyText(blocked)) throw blocked;
+  const left = withhold.leaveOutToolResults(turn.activeMessages, unacceptedIds);
+  if (left.count === 0) throw blocked;
+  turn.policyRetried = true;
+  const blockedPromptCount = typedPrompts.length;
+  for (const id of unacceptedIds || withhold.toolResultIds(messages)) leftOutIds.add(id);
+  switchToNewThread(turn, left.messages, extra);
+  const retryMessage = `${platform} still blocks the prompt; retrying once in a new thread without the ${left.count} tool output(s) it has not accepted yet`;
+  console.log(`\x1b[33m[Bridge] ${retryMessage}\x1b[0m`);
+  logActivity('system', { message: retryMessage });
+  try {
+    const r = await sendOnce(turn).catch((err) => {
+      // This time the reply was blocked, not the prompt. It gets the one
+      // retry every blocked reply gets, unless that was used up before.
+      if (!err || err.type !== 'content_policy' || !sawReplyText(err) || extra || !policyRetry.enabled) throw err;
+      const message = `${platform} blocked the model's reply; retrying once`;
+      console.log(`\x1b[33m[Bridge] ${message}\x1b[0m`);
+      logActivity('system', { message });
+      const hint = `\n\n${promptBuilder.REPLY_BLOCKED_HINT}`;
+      turn.promptText += hint;
+      turn.fullChars += hint.length;
+      return sendOnce(turn);
+    });
+    // Kept for diagnosis: the request succeeds, so nothing else saves it.
+    saveBlockedPrompts(turn, blocked, typedPrompts.slice(0, blockedPromptCount));
+    return r;
+  } catch (again) {
+    if (again && again.type === 'content_policy') {
+      again.policyRetried = true;
+      again.likelyReplyBlock = sawReplyText(again);
+      again.leftOutRetry = !again.likelyReplyBlock;
+    }
+    throw again;
+  }
+}
+
+/**
+ * Enterprise policy block that arrived only after a full generation:
+ * most likely Model Armor rejected the model's reply, not the prompt,
+ * and a fresh generation usually passes. Resend once into the same
+ * thread; an early block (the prompt itself) would only repeat.
+ */
+async function sendPolicyAware(turn) {
+  const { platform } = turn;
+  const policyRetry = redactModule.policyRetrySettings();
+  try {
+    return await sendOnce(turn);
+  } catch (err) {
+    if (!err || err.type !== 'content_policy') throw err;
+    const sawReply = sawReplyText(err);
+    err.likelyReplyBlock = sawReply || redactModule.isLikelyReplyBlock(err.elapsedMs, policyRetry);
+    // Credential-handling code and access-control function identifiers
+    // in the prompt (e.g. a pasted file header mentioning a client
+    // secret, or a tool line naming chapter.checkPaidAccess) block even
+    // though redaction leaves them alone: withhold those lines and
+    // resend once in a new thread. Skipped for a likely reply block
+    // (reply text seen, or a block after the reply-block delay): the
+    // prompt passed, so withholding from it cannot help.
+    if (!turn.policyRetried && !err.likelyReplyBlock && withhold.withholdEnabled()) {
+      const w = withhold.withholdMessages(turn.activeMessages);
+      if (w.count > 0) {
+        turn.policyRetried = true;
+        switchToNewThread(turn, w.messages);
+        console.log(
+          `\x1b[33m[Bridge] ${platform} blocked the prompt; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld\x1b[0m`
+        );
+        logActivity('system', {
+          message: `${platform} blocked the prompt; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld`
+        });
+        try {
+          return await sendOnce(turn);
+        } catch (again) {
+          if (!again || again.type !== 'content_policy') throw again;
+          again.policyRetried = true;
+          again.withheldRetry = true;
+          return await retryWithoutNewOutputs(turn, again);
+        }
+      }
+      return await retryWithoutNewOutputs(turn, err);
+    }
+    if (turn.policyRetried || !policyRetry.enabled || !err.likelyReplyBlock) throw err;
+    turn.policyRetried = true;
+    console.log(
+      `\x1b[33m[Bridge] ${platform} blocked the reply after ${Math.round(err.elapsedMs / 1000)}s (likely the model's own reply); retrying once\x1b[0m`
+    );
+    logActivity('system', { message: `${platform} blocked the model's reply; retrying once.` });
+    // Tell the model why: the usual cause is personal data it wrote
+    // itself (test IDs, names with pay), which a bare resend repeats.
+    const hint = `\n\n${promptBuilder.REPLY_BLOCKED_HINT}`;
+    turn.promptText += hint;
+    turn.fullChars += hint.length;
+    const wasNewThread = turn.thread.mode === 'new';
+    try {
+      return await sendOnce(turn);
+    } catch (again) {
+      if (!again || again.type !== 'content_policy') throw again;
+      again.policyRetried = true;
+      again.likelyReplyBlock = true;
+      // Blocked again in the same thread: the thread's own history can
+      // keep tripping the policy while a fresh thread with the same
+      // transcript passes. Try that once, credential and access-control
+      // lines withheld. A prompt that was already sent as a new thread
+      // gets this third attempt too when such lines can be withheld: a
+      // late (reply-shaped) first block skips the early withheld retry,
+      // so without this a new-thread prompt with credential-handling
+      // code or access-control function identifiers would fail without
+      // the withheld lines ever being tried.
+      const w = withhold.withholdEnabled() ? withhold.withholdMessages(turn.activeMessages) : { messages: turn.activeMessages, count: 0 };
+      if (wasNewThread && w.count === 0) return await retryWithoutNewOutputs(turn, again, hint);
+      switchToNewThread(turn, w.count > 0 ? w.messages : turn.activeMessages, hint);
+      const retryMessage =
+        w.count > 0
+          ? `${platform} blocked the reply again; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld`
+          : `${platform} blocked the reply again in the same thread; retrying once in a new thread`;
+      console.log(`\x1b[33m[Bridge] ${retryMessage}\x1b[0m`);
+      logActivity('system', { message: retryMessage });
+      try {
+        return await sendOnce(turn);
+      } catch (third) {
+        if (!third || third.type !== 'content_policy') throw third;
+        third.policyRetried = true;
+        third.likelyReplyBlock = true;
+        // Reply text was seen: the prompt passed, so do not blame its lines.
+        if (w.count > 0 && !sawReplyText(third)) third.withheldRetry = true;
+        return await retryWithoutNewOutputs(turn, third, hint);
+      }
+    }
+  }
+}
+
+/**
+ * Prompt-too-large retry: the webchat rejected the prompt outright
+ * because the conversation exceeds its size limit. Resend once in a
+ * new thread with a compacted transcript; a second rejection becomes
+ * a 400 prompt_too_large error instead of an endless retry by the
+ * harness.
+ */
+async function sendMain(turn) {
+  const { platform, limits } = turn;
+  try {
+    return await sendPolicyAware(turn);
+  } catch (err) {
+    if (!err || err.type !== 'prompt_too_large') throw err;
+    if (turn.compactRetried) {
+      err.detail = err.message;
+      err.message = compact.PROMPT_TOO_LARGE_MESSAGE;
+      throw err;
+    }
+    turn.compactRetried = true;
+    const budget =
+      turn.thread.mode === 'new'
+        ? Math.min(limits.compactChars, Math.floor(turn.promptText.length * 0.6))
+        : limits.compactChars;
+    const rebuilt = buildCompacted(turn, budget);
+    const msg = `${platform} said the prompt is too large; retrying once in a new thread with a compacted transcript (${rebuilt.dropped} messages left out, ${rebuilt.trimmed} tool results trimmed, ${rebuilt.text.length} chars)`;
+    leaveConversation(turn);
+    turn.promptText = rebuilt.text;
+    turn.fullChars = rebuilt.text.length;
+    turn.fullText = rebuilt.text;
+    turn.logPlanMode = 'new';
+    turn.logThread = { mode: 'new', id: null, url: null };
+    console.log(`\x1b[33m[Bridge] ${msg}\x1b[0m`);
+    logActivity('system', { message: msg });
+    try {
+      return await sendPolicyAware(turn);
+    } catch (again) {
+      if (again && again.type === 'prompt_too_large') {
+        again.detail = again.message;
+        again.message = compact.PROMPT_TOO_LARGE_MESSAGE;
+      }
+      throw again;
+    }
+  }
+}
+
+/**
+ * The tab refused before typing anything (tab_busy: still generating,
+ * e.g. a prompt from before a restart). That is not a failed request
+ * while time remains: cool the tab down, release it, and wait for a tab
+ * to free up — the same tab only in 'current' mode, where the
+ * conversation lives in whatever chat is open; any tab of its account in
+ * 'continue' (the prompt carries the conversation URL), any tab a new
+ * conversation may use in 'new'.
+ */
+async function sendOrWait(turn) {
+  const { platform } = turn;
+  let busyTab = null;
+  return sendWithBusyWait({
+    send: () => sendMain(turn),
+    waitMs: BUSY_WAIT_MS,
+    markBusy: () => {
+      busyTab = turn.lease.tab;
+      busyTab.busyUntil = Date.now() + 5000;
+    },
+    release: () => {
+      if (turn.lease) {
+        turn.lease.release();
+        turn.lease = null;
+      }
+    },
+    acquire: async (_err, remainingMs) => {
+      const missingMs = Math.max(0, remainingMs);
+      turn.lease = await acquireTab(
+        platform,
+        turn.thread.mode === 'current'
+          ? { only: (t) => t === busyTab, label: 'busy-wait', missingMs }
+          : { ...leaseRules(platform, turn.plan.mode === 'continue' ? turn.plan.thread : null), label: 'busy-wait', missingMs }
+      );
+      stopWhenOutOfQuota(turn);
+      return turn.lease;
+    },
+    log: (info) => {
+      if (info.phase === 'waiting') {
+        console.log(
+          `\x1b[33m[Bridge] ${platform} tab busy; waiting for a free tab (up to ${Math.round(BUSY_WAIT_MS / 1000)}s)\x1b[0m`
+        );
+      } else if (info.phase === 'recovered') {
+        console.log(`\x1b[32m[Bridge] ${platform} tab free after ${Math.round(info.elapsedMs / 1000)}s\x1b[0m`);
+      }
+    }
+  });
+}
+
+/** Sends the prompt; a conversation this account may not open goes on in a new one. */
+async function sendTurn(turn) {
+  const { platform } = turn;
+  try {
+    return await sendOrWait(turn);
+  } catch (err) {
+    if (!isNoAccessError(err) || turn.plan.mode !== 'continue') throw err;
+    console.log(
+      `\x1b[33m[Bridge] ${accounts.loginLabel(turn.lease.tab)} may not open ${turn.plan.thread.id}; starting a new thread\x1b[0m`
+    );
+    // Not a tab to use again until its page reports something else.
+    turn.lease.tab.pageError = 'no_access';
+    turn.lease.release();
+    turn.lease = null;
+    switchToNewThread(turn, turn.activeMessages);
+    turn.lease = await acquireTabForNew(platform);
+    logAccountInUse(platform, turn.lease.tab, turn.plan);
+    return await sendOrWait(turn);
+  }
+}
+
+/**
+ * Hidden values are remembered in memory only, but the webchat thread
+ * outlives a bridge restart. Rebuilding the transcript hides the same
+ * values behind the same tokens again, so a token never ends up in a file.
+ */
+function restoreMasked(turn, r) {
+  const { messages } = turn;
+  if (!pii.hasUnknownToken(r.text)) return r;
+  withhold.withholdMessages(messages);
+  buildTranscript(turn, messages);
+  if (pii.hasUnknownToken(r.text)) {
+    console.log('\x1b[33m[Bridge] the reply holds a placeholder this bridge did not make; it is passed on as it is\x1b[0m');
+  }
+  return { ...r, text: pii.unmaskPii(r.text) };
+}
+
+/** Reads the tool calls of the answer, and asks the webchat to fix the ones the harness could not use. */
+async function readToolCalls(turn, result) {
+  const { options, modelId, platform, toolStyle, desiredModel, parseTools, typedPrompts, fixPrompts, replies } = turn;
+  let parsed = parseToolCalls(result.text, parseTools);
+  const keptCalls = [];
+  const keptKeys = new Set();
+  const contentParts = [];
+  if (parsed.content) contentParts.push(parsed.content);
+  const addCalls = (list) => {
+    for (const c of list || []) {
+      const key = canonicalCallKey(c);
+      if (keptKeys.has(key)) continue;
+      keptKeys.add(key);
+      keptCalls.push(c);
+    }
+  };
+  let retries = 0;
+  while (parsed.problems.length && retries < TOOL_RETRIES) {
+    addCalls(parsed.validCalls);
+    retries++;
+    console.log(`\x1b[33m[Tool Call Fix ${retries}/${TOOL_RETRIES}]\x1b[0m ${parsed.problems.join(' | ')}`);
+    logActivity('system', { message: `Asked the webchat to fix its tool call: ${parsed.problems.join(' ')}` });
+    brokenCalls.save({
+      source: options.source || 'unknown',
+      platform: turn.logPlatform,
+      model: (typeof modelId === 'string' && modelId) || null,
+      servedModel: turn.logServedModel,
+      thread: turn.logThread,
+      reasons: parsed.problems,
+      reply: pii.maskPii(result.text).text
+    });
+    const fixPrompt = promptBuilder.buildCorrection(parsed.problems, parseTools, {
+      platform,
+      toolStyle,
+      style: toolStyle,
+      keptCalls
+    });
+    stopWhenClientLeft(turn);
+    fixPrompts.push(fixPrompt);
+    try {
+      result = await dispatchPrompt(fixPrompt, [], {
+        thread: { mode: 'current' },
+        tab: turn.lease.tab,
+        strictTab: true,
+        platform,
+        toolStyle,
+        modelId,
+        desiredModel,
+        suppressModelLog: true
+      });
+      typedPrompts.push(fixPrompt);
+    } catch (err) {
+      if (!isTabBusyError(err)) typedPrompts.push(fixPrompt);
+      throw err;
+    }
+    result = restoreMasked(turn, result);
+    turn.logPlatform = result.platform || platform;
+    turn.logServedModel = result.model || null;
+    replies.push(result.text || '');
+    throwIfPolicyRefusal(result.text, platform);
+    parsed = parseToolCalls(result.text, parseTools);
+    if (parsed.content) contentParts.push(parsed.content);
+  }
+  addCalls(retries > 0 && parsed.problems.length && keptCalls.length ? parsed.validCalls : parsed.calls);
+  return { result, parsed, keptCalls, retries, contentParts };
+}
+
 /**
  * One attempt: pick the webchat conversation, send the full transcript or only
  * the new part, read tool calls back, and ask the webchat to fix tool calls
@@ -2024,118 +2448,71 @@ async function completeChatOnce(payload, options = {}) {
   const resolvedDesired = desiredVariantFor(platform, modelId, options.desiredModel);
   const desiredModel = resolvedDesired ? resolvedDesired.variant : null;
 
-  // One tab is leased for the whole request (main prompt and fix prompts);
-  // a conversation being continued is locked so no other request writes
-  // into it at the same time. Both are released at the end.
-  let lease = null;
-  let releaseThread = null;
-  // Failure logging (see the catch below): every prompt actually handed to
-  // the tab — the main prompt once an attempt gets past a tab_busy refusal,
-  // plus each fix prompt sent — and the plan/platform/model known by then.
-  // Declared out here so the catch can read them.
+  const messages = suggestionsLib.stripQuotaMessages(Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : []);
+  const toolChoice = payload.tool_choice;
+  const offeredTools = Array.isArray(payload.tools) ? payload.tools : [];
+  const files = [];
   const typedPrompts = [];
-  // Policy blocks of this request: one entry per blocked attempt, with
-  // whatever reply text the extension saw before the block.
-  const policyBlocks = [];
-  // The saved conversation this request belongs to, also after it moved to a new one.
-  let savedThread = null;
-  let logPlanMode = null;
-  let logPlatform = platform;
-  let logServedModel = null;
-  let logBreakdownTokens = null;
-  let logThread = null;
-  const saveBlockedPrompts = (err, prompts) => {
-    const file = blockedPrompts.save({
-      source: options.source || 'unknown',
-      platform: logPlatform,
-      model: (typeof modelId === 'string' && modelId) || null,
-      servedModel: logServedModel || (lease && lease.tab && lease.tab.model) || null,
-      thread: logThread || { mode: logPlanMode || 'current' },
-      reasons: Array.isArray(err.answerSkippedReasons) ? err.answerSkippedReasons : Array.isArray(err.reasons) ? err.reasons : [],
-      prompts,
-      attempts: policyBlocks
-    });
-    if (file) console.log(`\x1b[33m[Bridge] blocked prompt saved: ${file}\x1b[0m`);
+
+  // What the steps of this request share. The functions above read and change it.
+  const turn = {
+    options,
+    modelId,
+    platform,
+    toolStyle,
+    resolvedDesired,
+    desiredModel,
+    messages,
+    toolChoice,
+    offeredTools,
+    parseTools: toolChoice === 'none' ? [] : offeredTools,
+    files,
+    limits: compact.contextLimits(),
+    // One tab is leased for the whole request (main prompt and fix prompts);
+    // a conversation being continued is locked so no other request writes
+    // into it at the same time. Both are released at the end.
+    lease: null,
+    releaseThread: null,
+    // The webchat conversation, and the saved one this request belongs to, also after it moved to a new one.
+    plan: null,
+    thread: null,
+    savedThread: null,
+    // Tool outputs left out of this conversation, and the ones it has not accepted yet (null: every one).
+    leftOutIds: new Set(),
+    unacceptedIds: null,
+    // The prompt, and the messages it was built from.
+    activeMessages: messages,
+    promptText: '',
+    fullText: '',
+    fullChars: 0,
+    // Suggestion chips are only requested for the main send: once a prompt
+    // has actually been typed (success, or any non-busy failure), policy /
+    // compact retries and tool-call fix prompts get no chips.
+    mainSuggestions: true,
+    policyRetried: false,
+    compactRetried: false,
+    fixPrompts: [],
+    replies: [],
+    // For the failure log (see the catch below): every prompt actually typed,
+    // one entry per policy block with the reply text seen before it, and the
+    // plan, platform and model known by then.
+    typedPrompts,
+    policyBlocks: [],
+    logPlanMode: null,
+    logPlatform: platform,
+    logServedModel: null,
+    logBreakdownTokens: null,
+    logThread: null
   };
   try {
-    const messages = suggestionsLib.stripQuotaMessages(Array.isArray(payload.messages) ? payload.messages.filter(Boolean) : []);
-    const toolChoice = payload.tool_choice;
-    const offeredTools = Array.isArray(payload.tools) ? payload.tools : [];
-    const parseTools = toolChoice === 'none' ? [] : offeredTools;
-
-    const files = [];
     const collectFile = (item) => {
-      const resolved = resolveFileItem(item, files.length + 1);
+      const resolved = resolveFileItem(item, files.length + 1, options.localFiles);
       if (resolved) files.push(resolved);
     };
     for (const item of payload.files || payload.images || []) collectFile(item);
 
     const mode = effectiveThreadModeForPlatform(platform);
-    let plan;
-    for (;;) {
-      plan = planConversation(platform, messages, offeredTools, resolvedDesired);
-      // Another request is writing into this conversation: wait for it to
-      // record its reply, then plan again against the new state.
-      if (plan.mode === 'continue' && threadLocks.isLocked(plan.thread.id)) {
-        await threadLocks.wait(plan.thread.id);
-        continue;
-      }
-      break;
-    }
-    // Tool outputs an earlier policy block made the bridge leave out of this
-    // conversation. The harness still resends them, so every transcript
-    // rebuilt for a new thread leaves them out again.
-    const leftOutIds = new Set((plan.mode === 'continue' && plan.thread.leftOut) || []);
-    const transcript = leftOutIds.size ? withhold.leaveOutToolResults(messages, leftOutIds).messages : messages;
-    // Tool outputs a prompt block can be about: the ones this conversation has
-    // not accepted yet. Null (every one) when no conversation is continued.
-    const unacceptedIds = plan.mode === 'continue' ? new Set(withhold.toolResultIds(plan.newMessages)) : null;
-    const asNewThread = (p) => ({ mode: 'new', platform: p.platform, desiredModel: p.desiredModel, keys: p.keys });
-    savedThread = plan.mode === 'continue' ? plan.thread : null;
-    // The harness answered that this conversation goes on in another account.
-    if (options.moveAccount && savedThread) plan = asNewThread(plan);
-    // Out of quota: fail with 429 before leasing a tab or typing anything, and
-    // again after a wait for a tab, because the quota may have run out meanwhile.
-    const stopWhenOutOfQuota = () => throwIfQuotaStops(platform, plan.mode === 'continue' ? plan.thread : null);
-    stopWhenOutOfQuota();
-    if (plan.mode === 'continue') {
-      releaseThread = threadLocks.take(plan.thread.id);
-      // A conversation with no known URL can only be continued in the tab
-      // that still shows it; if no tab does, start over with the full transcript.
-      if (!plan.thread.url) {
-        const threadId = plan.thread.id;
-        if (liveTabsFor(platform).some((t) => t.currentThreadId === threadId)) {
-          try {
-            lease = await acquireTab(platform, { only: (t) => t.currentThreadId === threadId, label: threadId });
-          } catch (err) {
-            if (err.status !== 503) throw err;
-          }
-        }
-        if (!lease) {
-          plan = asNewThread(plan);
-          releaseThread();
-          releaseThread = null;
-        }
-      }
-    }
-    if (!lease && plan.mode === 'continue') {
-      try {
-        lease = await acquireTabForThread(platform, plan.thread);
-      } catch (err) {
-        if (err.status !== 503 || !liveTabsFor(platform).length) throw err;
-        // Its account is not open any more (signed in to another one, browser
-        // closed). Any other account only gets a "no permission" page.
-        console.log(
-          `\x1b[33m[Bridge] ${plan.thread.id} belongs to ${accounts.loginLabel(plan.thread)}, which no open tab can reach; starting a new thread\x1b[0m`
-        );
-        plan = asNewThread(plan);
-        releaseThread();
-        releaseThread = null;
-      }
-    }
-    if (!lease) lease = await acquireTabForNew(platform, { label: plan.mode });
-    stopWhenOutOfQuota();
-    logAccountInUse(platform, lease.tab, plan);
+    await leaseForTurn(turn);
 
     // The full transcript is also what the harness pays for, so usage is estimated from it.
     // Secret redaction inside the prompt builder reports its count through
@@ -2149,16 +2526,16 @@ async function completeChatOnce(payload, options = {}) {
     // just for the usage estimate, so when the thread already knows its
     // size from the last turn, estimate instead of rebuilding (and
     // re-redacting) the whole history every turn.
-    const priorThread = plan.mode === 'continue' ? plan.thread : null;
+    const priorThread = turn.plan.mode === 'continue' ? turn.plan.thread : null;
     const canSkipFull = Boolean(priorThread && priorThread.transcriptChars > 0);
     const priorChars = canSkipFull
       ? priorThread.transcriptChars + ((priorThread.reply && priorThread.reply.text) || '').length
       : 0;
-    let fullText = canSkipFull ? '' : promptBuilder.buildFullPrompt(transcript, {
+    turn.fullText = canSkipFull ? '' : promptBuilder.buildFullPrompt(turn.activeMessages, {
       tools: offeredTools,
       toolChoice,
       toolDoc: TOOL_DOC,
-      collectFile: plan.mode === 'continue' ? null : collectFile,
+      collectFile: turn.plan.mode === 'continue' ? null : collectFile,
       platform,
       toolStyle,
       style: toolStyle,
@@ -2169,17 +2546,17 @@ async function completeChatOnce(payload, options = {}) {
         fullRedacted = n;
       }
     });
-    let promptText = fullText;
-    let thread = { mode: plan.mode === 'new' ? 'new' : 'current' };
-    if (plan.mode === 'continue') {
-      promptText = promptBuilder.buildDeltaPrompt(plan.newMessages, {
+    turn.promptText = turn.fullText;
+    turn.thread = { mode: turn.plan.mode === 'new' ? 'new' : 'current' };
+    if (turn.plan.mode === 'continue') {
+      turn.promptText = promptBuilder.buildDeltaPrompt(turn.plan.newMessages, {
         tools: offeredTools,
         toolChoice,
         toolDoc: TOOL_DOC,
         collectFile,
         allMessages: messages,
-        toolsChanged: plan.toolsChanged,
-        systemMessages: plan.systemMessages,
+        toolsChanged: turn.plan.toolsChanged,
+        systemMessages: turn.plan.systemMessages,
         platform,
         toolStyle,
         style: toolStyle,
@@ -2190,65 +2567,43 @@ async function completeChatOnce(payload, options = {}) {
           deltaRedacted = n;
         }
       });
-      thread = { mode: 'continue', url: plan.thread.url || null };
-      if (!thread.url) thread = { mode: 'current' };
+      turn.thread = { mode: 'continue', url: turn.plan.thread.url || null };
+      if (!turn.thread.url) turn.thread = { mode: 'current' };
     }
 
     // Both builders run above; the breakdown of the prompt actually sent
     // (delta when continuing, full otherwise) drives the log line below
     // and the usage-log breakdown field (success and failed lines).
-    const sentBreakdown = plan.mode === 'continue' ? deltaBreakdown : fullBreakdown;
-    let fullChars = canSkipFull ? priorChars + promptText.length : fullText.length;
-    logBreakdownTokens = usageLib.breakdownTokens(sentBreakdown);
+    const sentBreakdown = turn.plan.mode === 'continue' ? deltaBreakdown : fullBreakdown;
+    turn.fullChars = canSkipFull ? priorChars + turn.promptText.length : turn.fullText.length;
+    turn.logBreakdownTokens = usageLib.breakdownTokens(sentBreakdown);
 
     const redactedSecretsCount =
-      (plan.mode === 'continue' ? deltaRedacted : fullRedacted) + redactResolvedTextFiles(files);
+      (turn.plan.mode === 'continue' ? deltaRedacted : fullRedacted) + redactResolvedTextFiles(files, platform);
 
     // Proactive cap: a webchat conversation holding more than the limit
     // would be rejected (PROMPT_TOO_LARGE), so start a new thread with a
     // compacted transcript instead of typing the delta into it.
-    const limits = compact.contextLimits();
-    let activeMessages = transcript;
-    const buildTranscript = (msgs) =>
-      promptBuilder.buildFullPrompt(msgs, {
-        tools: offeredTools,
-        toolChoice,
-        toolDoc: TOOL_DOC,
-        collectFile: null,
-        platform,
-        toolStyle,
-        style: toolStyle,
-        onBreakdown: () => {},
-        onRedact: () => {}
-      });
-    const buildCompacted = (budget, sourceMessages = activeMessages) => {
-      const c = compact.compactMessages(sourceMessages, { budgetChars: budget, toolResultChars: limits.toolResultChars });
-      return { text: buildTranscript(c.messages), ...c };
-    };
+    const { limits } = turn;
     const overLimit =
-      limits.maxChars > 0 && (plan.mode === 'continue' ? fullChars : promptText.length) > limits.maxChars;
-    const rebuilt = overLimit ? buildCompacted(limits.compactChars) : null;
+      limits.maxChars > 0 && (turn.plan.mode === 'continue' ? turn.fullChars : turn.promptText.length) > limits.maxChars;
+    const rebuilt = overLimit ? buildCompacted(turn, limits.compactChars) : null;
     // Compaction never touches system prompts, so a huge one can leave the
     // compacted transcript about as big as the conversation it replaces, and
     // a new thread would be over the limit again on the very next step. Keep
     // typing deltas until a restart frees real room; if the webchat does
     // refuse the size, the prompt_too_large retry below takes over.
-    if (rebuilt && plan.mode === 'continue' && fullChars - rebuilt.text.length < limits.maxChars / 4) {
+    if (rebuilt && turn.plan.mode === 'continue' && turn.fullChars - rebuilt.text.length < limits.maxChars / 4) {
       console.log(
-        `\x1b[33m[Bridge] ${platform}: conversation is at ${fullChars} chars (limit ${limits.maxChars}), but compacting would still leave ${rebuilt.text.length}; staying in the same thread\x1b[0m`
+        `\x1b[33m[Bridge] ${platform}: conversation is at ${turn.fullChars} chars (limit ${limits.maxChars}), but compacting would still leave ${rebuilt.text.length}; staying in the same thread\x1b[0m`
       );
     } else if (rebuilt) {
-      const wouldReach = fullChars;
-      thread = { mode: 'new' };
-      plan = asNewThread(plan);
-      if (releaseThread) {
-        releaseThread();
-        releaseThread = null;
-      }
-      promptText = rebuilt.text;
-      activeMessages = rebuilt.messages;
-      fullChars = rebuilt.text.length;
-      fullText = rebuilt.text;
+      const wouldReach = turn.fullChars;
+      leaveConversation(turn);
+      turn.promptText = rebuilt.text;
+      turn.activeMessages = rebuilt.messages;
+      turn.fullChars = rebuilt.text.length;
+      turn.fullText = rebuilt.text;
       const msg = `${platform}: conversation would reach ${wouldReach} chars (limit ${limits.maxChars}); starting a new thread with a compacted transcript (${rebuilt.dropped} messages left out, ${rebuilt.trimmed} tool results trimmed, ${rebuilt.text.length} chars)`;
       console.log(`\x1b[33m[Bridge] ${msg}\x1b[0m`);
       logActivity('system', { message: msg });
@@ -2259,14 +2614,14 @@ async function completeChatOnce(payload, options = {}) {
       if (imageFiles.length > 0) {
         const visionSummary = await describeImagesForToolTurn(imageFiles, {
           platform,
-          leasedTab: lease.tab,
+          leasedTab: turn.lease.tab,
           modelId,
           desiredModel
         });
         if (visionSummary) {
-          const before = promptText.length;
-          promptText = promptBuilder.prependVisionSummary(promptText, visionSummary, imageFiles.length);
-          fullChars += promptText.length - before;
+          const before = turn.promptText.length;
+          turn.promptText = promptBuilder.prependVisionSummary(turn.promptText, visionSummary, imageFiles.length);
+          turn.fullChars += turn.promptText.length - before;
         }
       }
     }
@@ -2277,407 +2632,33 @@ async function completeChatOnce(payload, options = {}) {
 
     if (resolvedDesired) logDesiredModel(resolvedDesired);
     console.log(
-      `\x1b[90m[OpenAI Proxy] sending ${plan.mode === 'continue' ? 'delta' : 'full transcript'} (style=${toolStyle}): ${promptText.length} chars, ${offeredTools.length} tools\x1b[0m`
+      `\x1b[90m[OpenAI Proxy] sending ${turn.plan.mode === 'continue' ? 'delta' : 'full transcript'} (style=${toolStyle}): ${turn.promptText.length} chars, ${offeredTools.length} tools\x1b[0m`
     );
-    const breakdownLine = formatPromptBreakdown(sentBreakdown, logBreakdownTokens);
+    const breakdownLine = formatPromptBreakdown(sentBreakdown, turn.logBreakdownTokens);
     if (breakdownLine) {
       console.log(`\x1b[90m${breakdownLine}\x1b[0m`);
     }
-    if (promptText.length > 120000) {
+    if (turn.promptText.length > 120000) {
       console.log(
         '\x1b[33m[OpenAI Proxy] Very long prompt. Webchats may refuse or truncate it; disable unused MCP servers or tools in the harness, or lower BRIDGE_TOOL_DESC_CHARS.\x1b[0m'
       );
     }
-    const fixPrompts = [];
-    const replies = [];
-    logPlanMode = plan.mode;
-    logThread = {
-      mode: plan.mode,
-      id: plan.mode === 'continue' && plan.thread ? plan.thread.id : null,
-      url: thread.url || null
+    turn.logPlanMode = turn.plan.mode;
+    turn.logThread = {
+      mode: turn.plan.mode,
+      id: turn.plan.mode === 'continue' && turn.plan.thread ? turn.plan.thread.id : null,
+      url: turn.thread.url || null
     };
     // A tab_busy refusal happens before anything is typed, so only an
     // attempt that succeeds or fails any other way counts as sent (for the
     // failed-request usage line in the catch below).
-    // Suggestion chips are only requested for the main send: once a prompt
-    // has actually been typed (success, or any non-busy failure), policy /
-    // compact retries and tool-call fix prompts get no chips.
-    let mainSuggestions = true;
-    const sendOnce = async () => {
-      const startedAt = Date.now();
-      try {
-        const r = await dispatchPrompt(promptText, files, {
-          thread,
-          tab: lease.tab,
-          strictTab: true,
-          platform,
-          toolStyle,
-          modelId,
-          desiredModel,
-          suppressModelLog: true,
-          wantSuggestions: mainSuggestions
-        });
-        mainSuggestions = false;
-        typedPrompts.push(promptText);
-        // A refusal sentence in place of an answer is the same block as an
-        // ERROR frame: raise it here so the retry below sees both.
-        throwIfPolicyRefusal(r.text, r.platform || platform);
-        return r;
-      } catch (err) {
-        const typed = !isTabBusyError(err) && !isNoAccessError(err);
-        if (typed) mainSuggestions = false;
-        if (typed && !typedPrompts.includes(promptText)) typedPrompts.push(promptText);
-        if (err && err.type === 'content_policy') {
-          err.elapsedMs =
-            Number.isFinite(err.elapsedMs) && err.elapsedMs >= 0 ? err.elapsedMs : Date.now() - startedAt;
-          policyBlocks.push({ elapsedMs: err.elapsedMs, partialReply: typeof err.partialReply === 'string' ? err.partialReply : null });
-        }
-        throw err;
-      }
-    };
-    // Enterprise policy block that arrived only after a full generation:
-    // most likely Model Armor rejected the model's reply, not the prompt,
-    // and a fresh generation usually passes. Resend once into the same
-    // thread; an early block (the prompt itself) would only repeat.
-    const policyRetry = redactModule.policyRetrySettings();
-    let policyRetried = false;
-    // Switch this request to a new thread carrying the full transcript
-    // built from `msgs` (plus `extra` text at the end).
-    const switchToNewThread = (msgs, extra = '') => {
-      let builtText = buildTranscript(msgs);
-      let builtMessages = msgs;
-      if (limits.maxChars > 0 && builtText.length > limits.maxChars) {
-        const compacted = buildCompacted(limits.compactChars, msgs);
-        builtText = compacted.text;
-        builtMessages = compacted.messages;
-      }
-      activeMessages = builtMessages;
-      thread = { mode: 'new' };
-      plan = asNewThread(plan);
-      if (releaseThread) {
-        releaseThread();
-        releaseThread = null;
-      }
-      promptText = builtText + extra;
-      fullChars = promptText.length;
-      logPlanMode = 'new';
-      logThread = { mode: 'new', id: null, url: null };
-    };
-    // Reply text on the page before a block proves the model had started
-    // answering: the prompt itself passed.
-    const sawReplyText = (err) => typeof err.partialReply === 'string' && err.partialReply.trim().length > 0;
-    // Last resort for a prompt that stays blocked: whatever trips the policy
-    // is not something the bridge recognises, so resend once without the tool
-    // outputs this conversation has not accepted yet. Otherwise the harness
-    // resends the rejected content with every later message and the session
-    // never gets past it. Rethrows `blocked` when there is nothing to leave out.
-    const retryWithoutNewOutputs = async (blocked, extra = '') => {
-      if (!withhold.withholdEnabled() || sawReplyText(blocked)) throw blocked;
-      const left = withhold.leaveOutToolResults(activeMessages, unacceptedIds);
-      if (left.count === 0) throw blocked;
-      policyRetried = true;
-      const blockedPromptCount = typedPrompts.length;
-      for (const id of unacceptedIds || withhold.toolResultIds(messages)) leftOutIds.add(id);
-      switchToNewThread(left.messages, extra);
-      const retryMessage = `${platform} still blocks the prompt; retrying once in a new thread without the ${left.count} tool output(s) it has not accepted yet`;
-      console.log(`\x1b[33m[Bridge] ${retryMessage}\x1b[0m`);
-      logActivity('system', { message: retryMessage });
-      try {
-        const r = await sendOnce().catch((err) => {
-          // This time the reply was blocked, not the prompt. It gets the one
-          // retry every blocked reply gets, unless that was used up before.
-          if (!err || err.type !== 'content_policy' || !sawReplyText(err) || extra || !policyRetry.enabled) throw err;
-          const message = `${platform} blocked the model's reply; retrying once`;
-          console.log(`\x1b[33m[Bridge] ${message}\x1b[0m`);
-          logActivity('system', { message });
-          const hint = `\n\n${promptBuilder.REPLY_BLOCKED_HINT}`;
-          promptText += hint;
-          fullChars += hint.length;
-          return sendOnce();
-        });
-        // Kept for diagnosis: the request succeeds, so nothing else saves it.
-        saveBlockedPrompts(blocked, typedPrompts.slice(0, blockedPromptCount));
-        return r;
-      } catch (again) {
-        if (again && again.type === 'content_policy') {
-          again.policyRetried = true;
-          again.likelyReplyBlock = sawReplyText(again);
-          again.leftOutRetry = !again.likelyReplyBlock;
-        }
-        throw again;
-      }
-    };
-    const sendPolicyAware = async () => {
-      try {
-        return await sendOnce();
-      } catch (err) {
-        if (!err || err.type !== 'content_policy') throw err;
-        const sawReply = sawReplyText(err);
-        err.likelyReplyBlock = sawReply || redactModule.isLikelyReplyBlock(err.elapsedMs, policyRetry);
-        // Credential-handling code and access-control function identifiers
-        // in the prompt (e.g. a pasted file header mentioning a client
-        // secret, or a tool line naming chapter.checkPaidAccess) block even
-        // though redaction leaves them alone: withhold those lines and
-        // resend once in a new thread. Skipped for a likely reply block
-        // (reply text seen, or a block after the reply-block delay): the
-        // prompt passed, so withholding from it cannot help.
-        if (!policyRetried && !err.likelyReplyBlock && withhold.withholdEnabled()) {
-          const w = withhold.withholdMessages(activeMessages);
-          if (w.count > 0) {
-            policyRetried = true;
-            switchToNewThread(w.messages);
-            console.log(
-              `\x1b[33m[Bridge] ${platform} blocked the prompt; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld\x1b[0m`
-            );
-            logActivity('system', {
-              message: `${platform} blocked the prompt; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld`
-            });
-            try {
-              return await sendOnce();
-            } catch (again) {
-              if (!again || again.type !== 'content_policy') throw again;
-              again.policyRetried = true;
-              again.withheldRetry = true;
-              return await retryWithoutNewOutputs(again);
-            }
-          }
-          return await retryWithoutNewOutputs(err);
-        }
-        if (policyRetried || !policyRetry.enabled || !err.likelyReplyBlock) throw err;
-        policyRetried = true;
-        console.log(
-          `\x1b[33m[Bridge] ${platform} blocked the reply after ${Math.round(err.elapsedMs / 1000)}s (likely the model's own reply); retrying once\x1b[0m`
-        );
-        logActivity('system', { message: `${platform} blocked the model's reply; retrying once.` });
-        // Tell the model why: the usual cause is personal data it wrote
-        // itself (test IDs, names with pay), which a bare resend repeats.
-        const hint = `\n\n${promptBuilder.REPLY_BLOCKED_HINT}`;
-        promptText += hint;
-        fullChars += hint.length;
-        const wasNewThread = thread.mode === 'new';
-        try {
-          return await sendOnce();
-        } catch (again) {
-          if (!again || again.type !== 'content_policy') throw again;
-          again.policyRetried = true;
-          again.likelyReplyBlock = true;
-          // Blocked again in the same thread: the thread's own history can
-          // keep tripping the policy while a fresh thread with the same
-          // transcript passes. Try that once, credential and access-control
-          // lines withheld. A prompt that was already sent as a new thread
-          // gets this third attempt too when such lines can be withheld: a
-          // late (reply-shaped) first block skips the early withheld retry,
-          // so without this a new-thread prompt with credential-handling
-          // code or access-control function identifiers would fail without
-          // the withheld lines ever being tried.
-          const w = withhold.withholdEnabled() ? withhold.withholdMessages(activeMessages) : { messages: activeMessages, count: 0 };
-          if (wasNewThread && w.count === 0) return await retryWithoutNewOutputs(again, hint);
-          switchToNewThread(w.count > 0 ? w.messages : activeMessages, hint);
-          const retryMessage =
-            w.count > 0
-              ? `${platform} blocked the reply again; retrying once in a new thread with ${w.count} policy-sensitive span(s) withheld`
-              : `${platform} blocked the reply again in the same thread; retrying once in a new thread`;
-          console.log(`\x1b[33m[Bridge] ${retryMessage}\x1b[0m`);
-          logActivity('system', { message: retryMessage });
-          try {
-            return await sendOnce();
-          } catch (third) {
-            if (!third || third.type !== 'content_policy') throw third;
-            third.policyRetried = true;
-            third.likelyReplyBlock = true;
-            // Reply text was seen: the prompt passed, so do not blame its lines.
-            if (w.count > 0 && !sawReplyText(third)) third.withheldRetry = true;
-            return await retryWithoutNewOutputs(third, hint);
-          }
-        }
-      }
-    };
-    // Prompt-too-large retry: the webchat rejected the prompt outright
-    // because the conversation exceeds its size limit. Resend once in a
-    // new thread with a compacted transcript; a second rejection becomes
-    // a 400 prompt_too_large error instead of an endless retry by the
-    // harness.
-    let compactRetried = false;
-    const sendMain = async () => {
-      try {
-        return await sendPolicyAware();
-      } catch (err) {
-        if (!err || err.type !== 'prompt_too_large') throw err;
-        if (compactRetried) {
-          err.detail = err.message;
-          err.message = compact.PROMPT_TOO_LARGE_MESSAGE;
-          throw err;
-        }
-        compactRetried = true;
-        const budget =
-          thread.mode === 'new'
-            ? Math.min(limits.compactChars, Math.floor(promptText.length * 0.6))
-            : limits.compactChars;
-        const rebuilt = buildCompacted(budget);
-        const msg = `${platform} said the prompt is too large; retrying once in a new thread with a compacted transcript (${rebuilt.dropped} messages left out, ${rebuilt.trimmed} tool results trimmed, ${rebuilt.text.length} chars)`;
-        thread = { mode: 'new' };
-        plan = asNewThread(plan);
-        if (releaseThread) {
-          releaseThread();
-          releaseThread = null;
-        }
-        promptText = rebuilt.text;
-        fullChars = rebuilt.text.length;
-        fullText = rebuilt.text;
-        logPlanMode = 'new';
-        logThread = { mode: 'new', id: null, url: null };
-        console.log(`\x1b[33m[Bridge] ${msg}\x1b[0m`);
-        logActivity('system', { message: msg });
-        try {
-          return await sendPolicyAware();
-        } catch (again) {
-          if (again && again.type === 'prompt_too_large') {
-            again.detail = again.message;
-            again.message = compact.PROMPT_TOO_LARGE_MESSAGE;
-          }
-          throw again;
-        }
-      }
-    };
-    let result;
-    // The tab refused before typing anything (tab_busy: still generating,
-    // e.g. a prompt from before a restart). That is not a failed request
-    // while time remains: cool the tab down, release it, and wait for a tab
-    // to free up — the same tab only in 'current' mode, where the
-    // conversation lives in whatever chat is open; any tab of its account in
-    // 'continue' (the prompt carries the conversation URL), any tab a new
-    // conversation may use in 'new'.
-    let busyTab = null;
-    const sendOrWait = () => sendWithBusyWait({
-      send: sendMain,
-      waitMs: BUSY_WAIT_MS,
-      markBusy: () => {
-        busyTab = lease.tab;
-        busyTab.busyUntil = Date.now() + 5000;
-      },
-      release: () => {
-        if (lease) {
-          lease.release();
-          lease = null;
-        }
-      },
-      acquire: async (_err, remainingMs) => {
-        const missingMs = Math.max(0, remainingMs);
-        lease = await acquireTab(
-          platform,
-          thread.mode === 'current'
-            ? { only: (t) => t === busyTab, label: 'busy-wait', missingMs }
-            : { ...leaseRules(platform, plan.mode === 'continue' ? plan.thread : null), label: 'busy-wait', missingMs }
-        );
-        stopWhenOutOfQuota();
-        return lease;
-      },
-      log: (info) => {
-        if (info.phase === 'waiting') {
-          console.log(
-            `\x1b[33m[Bridge] ${platform} tab busy; waiting for a free tab (up to ${Math.round(BUSY_WAIT_MS / 1000)}s)\x1b[0m`
-          );
-        } else if (info.phase === 'recovered') {
-          console.log(`\x1b[32m[Bridge] ${platform} tab free after ${Math.round(info.elapsedMs / 1000)}s\x1b[0m`);
-        }
-      }
-    });
-    try {
-      result = await sendOrWait();
-    } catch (err) {
-      if (!isNoAccessError(err) || plan.mode !== 'continue') throw err;
-      console.log(
-        `\x1b[33m[Bridge] ${accounts.loginLabel(lease.tab)} may not open ${plan.thread.id}; starting a new thread\x1b[0m`
-      );
-      // Not a tab to use again until its page reports something else.
-      lease.tab.pageError = 'no_access';
-      lease.release();
-      lease = null;
-      switchToNewThread(activeMessages);
-      lease = await acquireTabForNew(platform);
-      logAccountInUse(platform, lease.tab, plan);
-      result = await sendOrWait();
-    }
-    // Hidden values are remembered in memory only, but the webchat thread
-    // outlives a bridge restart. Rebuilding the transcript hides the same
-    // values behind the same tokens again, so a token never ends up in a file.
-    const restoreMasked = (r) => {
-      if (!pii.hasUnknownToken(r.text)) return r;
-      withhold.withholdMessages(messages);
-      buildTranscript(messages);
-      if (pii.hasUnknownToken(r.text)) {
-        console.log('\x1b[33m[Bridge] the reply holds a placeholder this bridge did not make; it is passed on as it is\x1b[0m');
-      }
-      return { ...r, text: pii.unmaskPii(r.text) };
-    };
-    result = restoreMasked(result);
-    replies.push(result.text || '');
-    logPlatform = result.platform || platform;
-    logServedModel = result.model || null;
-    throwIfPolicyRefusal(result.text, platform);
-    let parsed = parseToolCalls(result.text, parseTools);
-    const keptCalls = [];
-    const keptKeys = new Set();
-    const contentParts = [];
-    if (parsed.content) contentParts.push(parsed.content);
-    const addCalls = (list) => {
-      for (const c of list || []) {
-        const key = canonicalCallKey(c);
-        if (keptKeys.has(key)) continue;
-        keptKeys.add(key);
-        keptCalls.push(c);
-      }
-    };
-    let retries = 0;
-    while (parsed.problems.length && retries < TOOL_RETRIES) {
-      addCalls(parsed.validCalls);
-      retries++;
-      console.log(`\x1b[33m[Tool Call Fix ${retries}/${TOOL_RETRIES}]\x1b[0m ${parsed.problems.join(' | ')}`);
-      logActivity('system', { message: `Asked the webchat to fix its tool call: ${parsed.problems.join(' ')}` });
-      brokenCalls.save({
-        source: options.source || 'unknown',
-        platform: logPlatform,
-        model: (typeof modelId === 'string' && modelId) || null,
-        servedModel: logServedModel,
-        thread: logThread,
-        reasons: parsed.problems,
-        reply: pii.maskPii(result.text).text
-      });
-      const fixPrompt = promptBuilder.buildCorrection(parsed.problems, parseTools, {
-        platform,
-        toolStyle,
-        style: toolStyle,
-        keptCalls
-      });
-      fixPrompts.push(fixPrompt);
-      try {
-        result = await dispatchPrompt(fixPrompt, [], {
-          thread: { mode: 'current' },
-          tab: lease.tab,
-          strictTab: true,
-          platform,
-          toolStyle,
-          modelId,
-          desiredModel,
-          suppressModelLog: true
-        });
-        typedPrompts.push(fixPrompt);
-      } catch (err) {
-        if (!isTabBusyError(err)) typedPrompts.push(fixPrompt);
-        throw err;
-      }
-      result = restoreMasked(result);
-      logPlatform = result.platform || platform;
-      logServedModel = result.model || null;
-      replies.push(result.text || '');
-      throwIfPolicyRefusal(result.text, platform);
-      parsed = parseToolCalls(result.text, parseTools);
-      if (parsed.content) contentParts.push(parsed.content);
-    }
-    addCalls(retries > 0 && parsed.problems.length && keptCalls.length ? parsed.validCalls : parsed.calls);
-    const finalCalls = keptCalls;
-
-    const toolCalls = finalCalls.map((c) => ({
+    const answer = restoreMasked(turn, await sendTurn(turn));
+    turn.replies.push(answer.text || '');
+    turn.logPlatform = answer.platform || platform;
+    turn.logServedModel = answer.model || null;
+    throwIfPolicyRefusal(answer.text, platform);
+    const { result, parsed, keptCalls, retries, contentParts } = await readToolCalls(turn, answer);
+    const toolCalls = keptCalls.map((c) => ({
       id: newCallId(options.toolCallIdPrefix || 'call_'),
       type: 'function',
       // Everything the bridge hid goes back in, so the harness gets the same
@@ -2707,16 +2688,16 @@ async function completeChatOnce(payload, options = {}) {
       }
     }
 
-    const threadRecorded = plan.mode !== 'current' && mode === 'auto';
+    const threadRecorded = turn.plan.mode !== 'current' && mode === 'auto';
     let recordedThread = null;
     if (threadRecorded) {
-      recordedThread = store.record(plan, {
+      recordedThread = store.record(turn.plan, {
         url: result.url,
-        account: accounts.accountOf(lease.tab),
+        account: accounts.accountOf(turn.lease.tab),
         platform,
         desiredModel,
-        transcriptChars: fullChars,
-        leftOut: [...leftOutIds],
+        transcriptChars: turn.fullChars,
+        leftOut: [...turn.leftOutIds],
         reply: { ids: toolCalls.map((c) => c.id), text: content }
       });
       // Keep the on-disk threads in step so a restart continues this
@@ -2724,29 +2705,29 @@ async function completeChatOnce(payload, options = {}) {
       persistThreadStores();
     }
 
-    lease.tab.currentThreadId = recordedThread ? recordedThread.id : null;
+    turn.lease.tab.currentThreadId = recordedThread ? recordedThread.id : null;
 
     const tokenUsage = usageLib.computeUsage({
-      fullText,
-      fullChars,
-      sentText: promptText,
-      threadMode: plan.mode,
+      fullText: turn.fullText,
+      fullChars: turn.fullChars,
+      sentText: turn.promptText,
+      threadMode: turn.plan.mode,
       recorded: threadRecorded,
-      fixPrompts,
-      replies
+      fixPrompts: turn.fixPrompts,
+      replies: turn.replies
     });
-    const servedModel = result.model || lease.tab.model || null;
-    const logAccount = accountForTab(lease && lease.tab, result.platform || platform);
+    const servedModel = result.model || turn.lease.tab.model || null;
+    const logAccount = accountForTab(turn.lease && turn.lease.tab, result.platform || platform);
     usageRecorder.record({
       source: options.source || 'unknown',
       platform: result.platform || platform,
       model: (typeof modelId === 'string' && modelId) || servedModel || null,
       served_model: servedModel,
-      thread: plan.mode,
+      thread: turn.plan.mode,
       fixes: retries,
       tool_calls: toolCalls.length,
       ...(logAccount ? { account: logAccount } : {}),
-      ...(logBreakdownTokens ? { breakdown: logBreakdownTokens } : {}),
+      ...(turn.logBreakdownTokens ? { breakdown: turn.logBreakdownTokens } : {}),
       usage: tokenUsage
     });
     console.log(
@@ -2765,9 +2746,9 @@ async function completeChatOnce(payload, options = {}) {
       finishReason: toolCalls.length ? 'tool_calls' : 'stop',
       problems: parsed.problems,
       retries,
-      threadMode: plan.mode,
+      threadMode: turn.plan.mode,
       redactedSecrets: redactedSecretsCount,
-      sentText: promptText,
+      sentText: turn.promptText,
       rawText: pii.restoreAll(result.text),
       tokenUsage,
       usage: usageLib.toOpenAIUsage(tokenUsage)
@@ -2778,21 +2759,21 @@ async function completeChatOnce(payload, options = {}) {
     // typed for this request (main + sent fix prompts; tab_busy refusals
     // typed nothing). Failures before typing (planning, leasing, quota
     // cooldown refusals above) log nothing. The error propagates unchanged.
-    const logAccount = accountForTab(lease && lease.tab, logPlatform);
+    const logAccount = accountForTab(turn.lease && turn.lease.tab, turn.logPlatform);
     if (typedPrompts.length) {
       const servedModel =
-        logServedModel || (lease && lease.tab && lease.tab.model) || (getTabForPlatform(logPlatform) || {}).model || null;
+        turn.logServedModel || (turn.lease && turn.lease.tab && turn.lease.tab.model) || (getTabForPlatform(turn.logPlatform) || {}).model || null;
       usageRecorder.record({
         source: options.source || 'unknown',
-        platform: logPlatform,
+        platform: turn.logPlatform,
         model: (typeof modelId === 'string' && modelId) || servedModel || null,
         served_model: servedModel,
-        thread: logPlanMode || 'current',
+        thread: turn.logPlanMode || 'current',
         ok: false,
         error: (err && (err.type || err.errorType)) || (err && err.status ? String(err.status) : 'error'),
         fixes: Math.max(0, typedPrompts.length - 1),
         ...(logAccount ? { account: logAccount } : {}),
-        ...(logBreakdownTokens ? { breakdown: logBreakdownTokens } : {}),
+        ...(turn.logBreakdownTokens ? { breakdown: turn.logBreakdownTokens } : {}),
         usage: {
           input_tokens: 0,
           cache_read_input_tokens: 0,
@@ -2806,33 +2787,25 @@ async function completeChatOnce(payload, options = {}) {
       });
     }
     if (typedPrompts.length && err && (err.type === 'content_policy' || err.errorType === 'content_policy')) {
-      saveBlockedPrompts(err, typedPrompts);
+      saveBlockedPrompts(turn, err, typedPrompts);
     }
     // A quota failure closes the platform's quota window in the usage log;
     // flush after the failed line above so the window includes it.
-    if (isQuotaError(err) && lease) {
-      flushPendingQuotaEvent(platform, lease.tab);
-      const paused = quotaPauses.until(quotaPlatformKey(platform), lease.tab) > 0;
-      if (paused && !savedThread && !quotaStop(platform)) err.tryNextAccount = true;
+    if (isQuotaError(err) && turn.lease) {
+      flushPendingQuotaEvent(platform, turn.lease.tab);
+      const paused = quotaPauses.until(quotaPlatformKey(platform), turn.lease.tab) > 0;
+      if (paused && !turn.savedThread && !quotaStop(platform)) err.tryNextAccount = true;
     }
     throw err;
   } finally {
-    if (lease) lease.release();
-    if (releaseThread) releaseThread();
+    if (turn.lease) turn.lease.release();
+    if (turn.releaseThread) turn.releaseThread();
   }
 }
 
 async function executeCliTool(call) {
   const args = call.arguments || {};
-  if (call.name === 'run_command') {
-    const riskCheck = await queryPhoneSystem1('/risk', { command: args.command });
-    if (riskCheck && riskCheck.requires_confirmation) {
-      console.log(
-        `\x1b[31m[Phone System 1 Warning]\x1b[0m Command flagged high-risk: ${riskCheck.reason || 'Destructive potential'}`
-      );
-    }
-    return tools.run_command(args);
-  }
+  if (call.name === 'run_command') return tools.run_command(args);
   if (call.name === 'read_file') return tools.read_file(args);
   if (call.name === 'write_file') return tools.write_file(args);
   return { error: `Unknown tool: ${call.name}` };
@@ -2864,9 +2837,7 @@ async function runAgentLoop(userGoal) {
       console.log(`\n\x1b[33m[Tool Call]\x1b[0m ${call.function.name}`);
       console.log(JSON.stringify(parsedArgs, null, 2));
       const toolResult = await executeCliTool({ name: call.function.name, arguments: parsedArgs });
-      const pruned = await queryPhoneSystem1('/prune', { output: JSON.stringify(toolResult, null, 2) });
-      const formattedOutput = pruned && pruned.output ? pruned.output : JSON.stringify(toolResult, null, 2);
-      messages.push({ role: 'tool', tool_call_id: call.id, content: formattedOutput });
+      messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(toolResult, null, 2) });
     }
 
     // Safety pacing: 1500ms human reading pace pause before sending subsequent automated prompts
@@ -2877,54 +2848,6 @@ async function runAgentLoop(userGoal) {
   }
 
   console.log('\x1b[31m[Agent Notice]\x1b[0m Reached maximum conversation turns.');
-}
-
-function parseMultipartBuffer(buffer, boundary) {
-  const boundaryBuffer = Buffer.from('--' + boundary);
-  let start = 0;
-  const files = [];
-
-  while (start < buffer.length) {
-    const idx = buffer.indexOf(boundaryBuffer, start);
-    if (idx === -1) break;
-    const nextIdx = buffer.indexOf(boundaryBuffer, idx + boundaryBuffer.length);
-    if (nextIdx === -1) break;
-
-    const part = buffer.slice(idx + boundaryBuffer.length, nextIdx);
-    const headerEnd = part.indexOf('\r\n\r\n');
-    if (headerEnd !== -1) {
-      const headerStr = part.slice(0, headerEnd).toString('utf8');
-      let data = part.slice(headerEnd + 4);
-      if (data.length >= 2 && data[data.length - 2] === 13 && data[data.length - 1] === 10) {
-        data = data.slice(0, data.length - 2);
-      }
-
-      const filenameMatch = headerStr.match(/filename="([^"]+)"/i);
-      const mimeMatch = headerStr.match(/Content-Type:\s*([^\r\n]+)/i);
-
-      if (filenameMatch) {
-        const filename = filenameMatch[1];
-        const mime = mimeMatch ? mimeMatch[1].trim() : getMimeType(filename);
-        files.push({
-          name: filename,
-          type: mime,
-          data: data.toString('base64'),
-          size: data.length
-        });
-      }
-    }
-    start = nextIdx;
-  }
-  return files;
-}
-
-function readRequestBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
 }
 
 function sendJsonError(res, status, message, type, opts = {}) {
@@ -2953,9 +2876,9 @@ function sendJsonError(res, status, message, type, opts = {}) {
 async function handleChatCompletions(req, res) {
   let payload;
   try {
-    payload = JSON.parse((await readRequestBody(req)) || '{}');
+    payload = await readJson(req);
   } catch (err) {
-    sendJsonError(res, 400, `Invalid JSON body: ${err.message}`);
+    sendJsonError(res, err.status || 400, err.message);
     return;
   }
 
@@ -3016,6 +2939,8 @@ async function handleChatCompletions(req, res) {
         platform: selection.platform,
         toolStyle: toolStyleForPlatform(selection.platform),
         moveAccount: gate.moveAccount,
+        localFiles: access.isLocalRequest(req),
+        clientLeft: () => res.destroyed,
         source: 'openai'
       }));
   } catch (err) {
@@ -3182,9 +3107,9 @@ function anthropicErrorFor(err) {
 async function handleAnthropicMessages(req, res) {
   let payload;
   try {
-    payload = JSON.parse((await readRequestBody(req)) || '{}');
+    payload = await readJson(req);
   } catch (err) {
-    sendAnthropicError(res, 400, 'invalid_request_error', `Invalid JSON body: ${err.message}`);
+    sendAnthropicError(res, err.status || 400, 'invalid_request_error', err.message);
     return;
   }
 
@@ -3289,6 +3214,8 @@ async function handleAnthropicMessages(req, res) {
         toolStyle: toolStyleForPlatform(selection.platform),
         toolCallIdPrefix: 'toolu_',
         moveAccount: gate.moveAccount,
+        localFiles: access.isLocalRequest(req),
+        clientLeft: () => res.destroyed,
         source: 'anthropic'
       }));
   } catch (err) {
@@ -3357,9 +3284,9 @@ async function handleAnthropicMessages(req, res) {
 async function handleAnthropicCountTokens(req, res) {
   let payload;
   try {
-    payload = JSON.parse((await readRequestBody(req)) || '{}');
+    payload = await readJson(req);
   } catch (err) {
-    sendAnthropicError(res, 400, 'invalid_request_error', `Invalid JSON body: ${err.message}`);
+    sendAnthropicError(res, err.status || 400, 'invalid_request_error', err.message);
     return;
   }
   try {
@@ -3471,8 +3398,16 @@ function start() {
     workerClient: mediaWorkerClient
   });
 
-  const server = http.createServer(async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+  const handleRequest = async (req, res) => {
+    const refused = access.refusal(req, { localOnly: LOCAL_ONLY });
+    if (refused) {
+      sendJsonError(res, 403, refused, 'forbidden');
+      return;
+    }
+    if (req.headers.origin) {
+      res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', '*');
 
@@ -3549,128 +3484,135 @@ function start() {
     }
 
     if (req.method === 'POST' && (pathname === '/upload' || pathname === '/v1/files')) {
-      const chunks = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', async () => {
-        try {
-          const buffer = Buffer.concat(chunks);
-          const contentType = req.headers['content-type'] || '';
-          let filesToStage = [];
+      try {
+        const buffer = await readBody(req);
+        const contentType = req.headers['content-type'] || '';
+        let filesToStage = [];
 
-          if (contentType.includes('multipart/form-data')) {
-            const boundaryMatch = contentType.match(/boundary=([^;]+)/i);
-            if (boundaryMatch) {
-              const boundary = boundaryMatch[1].trim();
-              filesToStage = parseMultipartBuffer(buffer, boundary);
-            }
-          } else if (contentType.includes('application/json')) {
-            const json = JSON.parse(buffer.toString('utf8') || '{}');
-            const fileItem = resolveFileItem(json);
-            if (fileItem) filesToStage.push(fileItem);
-          } else {
-            const filename = req.headers['x-filename'] || `binary_${Date.now()}.bin`;
-            const mime = contentType || getMimeType(filename);
-            filesToStage.push({
-              name: filename,
-              type: mime,
-              data: buffer.toString('base64'),
-              size: buffer.length
-            });
+        if (contentType.includes('multipart/form-data')) {
+          const boundaryMatch = contentType.match(/boundary=([^;]+)/i);
+          if (boundaryMatch) {
+            filesToStage = parseMultipartForm(buffer, boundaryMatch[1].trim()).files.filter((f) => f.filename).map((f) => ({
+              name: f.filename,
+              type: f.mimeType || getMimeType(f.filename),
+              data: f.buffer.toString('base64'),
+              size: f.buffer.length
+            }));
           }
-
-          if (filesToStage.length === 0) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: { message: 'No valid binary or file payload found' } }));
-            return;
-          }
-
-          const stagedResults = [];
-          for (const f of filesToStage) {
-            const fileId = `file-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-            stageFile(fileId, f);
-            stagedResults.push({
-              id: fileId,
-              object: 'file',
-              bytes: f.size,
-              created_at: Math.floor(Date.now() / 1000),
-              filename: f.name,
-              purpose: 'user_data',
-              status: 'processed'
-            });
-          }
-
-          const promptParam = parsedUrl.searchParams.get('prompt');
-          const autoSend = parsedUrl.searchParams.get('send') === 'true' || !!promptParam;
-
-          if (autoSend) {
-            const defaultTab = getDefaultTab();
-            if (!defaultTab) {
-              res.writeHead(503, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: { message: notConnectedError().message } }));
-              return;
-            }
-            console.log(
-              `\n\x1b[35m[HTTP Upload]\x1b[0m Forwarding ${filesToStage.length} attached file(s) to ${defaultTab.platform} (${defaultTab.model || 'unknown'})...`
-            );
-            const promptToSend = promptParam || 'Please inspect and analyze this uploaded file.';
-            const uploadStarted = Date.now();
-            const responseText = await sendPromptToChromeQueued(promptToSend, filesToStage, { platform: defaultTab.platform });
-            logActivity('prompt', {
-              source: 'upload',
-              prompt: `${promptToSend} (${filesToStage.length} file${filesToStage.length === 1 ? '' : 's'})`,
-              response: responseText,
-              elapsedMs: Date.now() - uploadStarted
-            });
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(
-              JSON.stringify({
-                files: stagedResults,
-                response: responseText
-              })
-            );
-            return;
-          }
-
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(stagedResults.length === 1 ? stagedResults[0] : { object: 'list', data: stagedResults }));
-        } catch (err) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: err.message } }));
+        } else if (contentType.includes('application/json')) {
+          const fileItem = resolveFileItem(JSON.parse(buffer.toString('utf8') || 'null'), 1, access.isLocalRequest(req));
+          if (fileItem) filesToStage.push(fileItem);
+        } else {
+          const filename = req.headers['x-filename'] || `binary_${Date.now()}.bin`;
+          filesToStage.push({
+            name: filename,
+            type: contentType || getMimeType(filename),
+            data: buffer.toString('base64'),
+            size: buffer.length
+          });
         }
-      });
+
+        if (filesToStage.length === 0) {
+          sendJsonError(res, 400, 'No valid binary or file payload found', 'invalid_request_error');
+          return;
+        }
+
+        const stagedResults = [];
+        for (const f of filesToStage) {
+          const fileId = `file-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+          stageFile(fileId, f);
+          stagedResults.push({
+            id: fileId,
+            object: 'file',
+            bytes: f.size,
+            created_at: Math.floor(Date.now() / 1000),
+            filename: f.name,
+            purpose: 'user_data',
+            status: 'processed'
+          });
+        }
+
+        const promptParam = parsedUrl.searchParams.get('prompt');
+        if (promptParam || parsedUrl.searchParams.get('send') === 'true') {
+          const defaultTab = getDefaultTab();
+          if (!defaultTab) throw notConnectedError();
+          console.log(
+            `\n\x1b[35m[HTTP Upload]\x1b[0m Forwarding ${filesToStage.length} attached file(s) to ${defaultTab.platform} (${defaultTab.model || 'unknown'})...`
+          );
+          const promptToSend = promptParam || 'Please inspect and analyze this uploaded file.';
+          const uploadStarted = Date.now();
+          const responseText = await sendPromptToChromeQueued(promptToSend, filesToStage, { platform: defaultTab.platform });
+          logActivity('prompt', {
+            source: 'upload',
+            prompt: `${promptToSend} (${filesToStage.length} file${filesToStage.length === 1 ? '' : 's'})`,
+            response: responseText,
+            elapsedMs: Date.now() - uploadStarted
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ files: stagedResults, response: responseText }));
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(stagedResults.length === 1 ? stagedResults[0] : { object: 'list', data: stagedResults }));
+      } catch (err) {
+        sendJsonError(res, err.status || (err instanceof SyntaxError ? 400 : 500), err.message, err.type, err);
+      }
       return;
     }
 
     if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/v1/vision/chat/completions' || pathname === '/chat/completions')) {
-      handleChatCompletions(req, res);
+      await handleChatCompletions(req, res);
       return;
     }
 
     // Anthropic API style: x-api-key / authorization / anthropic-version /
     // anthropic-beta headers are accepted and ignored, CORS is set above.
     if (req.method === 'POST' && pathname === '/v1/messages/count_tokens') {
-      handleAnthropicCountTokens(req, res);
+      await handleAnthropicCountTokens(req, res);
       return;
     }
 
     if (req.method === 'POST' && pathname === '/v1/messages') {
-      handleAnthropicMessages(req, res);
+      await handleAnthropicMessages(req, res);
       return;
     }
 
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'Not found' } }));
+  };
+
+  // One bad request never takes the bridge down with it.
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      const badAddress = err instanceof URIError || err.code === 'ERR_INVALID_URL';
+      console.error(`\x1b[31m[Bridge Error]\x1b[0m ${req.method} ${req.url}: ${err.message}`);
+      if (res.headersSent) res.end();
+      else sendJsonError(res, err.status || (badAddress ? 400 : 500), err.message);
+    });
   });
 
-  const wss = new WebSocketServer({ server });
+  const wss = new WebSocketServer({
+    server,
+    verifyClient: ({ req }, done) => {
+      const refused = access.refusal(req, { localOnly: LOCAL_ONLY, webchat: true });
+      if (refused) console.log(`\x1b[33m[Bridge] refused a WebSocket: ${refused}\x1b[0m`);
+      done(!refused, 403, refused || undefined);
+    }
+  });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    const isLocal = access.isLocalRequest(req);
+    ws.on('error', (err) => console.log(`\x1b[33m[Bridge] WebSocket error: ${err.message}\x1b[0m`));
+
     // Send initial configuration
     ws.send(JSON.stringify({ type: 'CONFIG', safeMode: isSafeMode }));
 
     ws.on('message', async (message) => {
       try {
         const data = JSON.parse(message);
+        // The extension runs on this machine: a remote client only sends prompts.
+        if (!isLocal && EXTENSION_MESSAGES.has(data.type)) return;
         if (data.type === 'HELLO' || data.type === 'STATUS' || data.type === 'FOCUS') {
           // Content-script tab announcing itself. Each socket keeps its own
           // record, so tabs of different platforms stay connected side by
@@ -3708,7 +3650,7 @@ function start() {
           const wsStarted = Date.now();
           try {
             if (data.messages) {
-              const out = await completeChat(data, { platform: data.platform, modelId: data.model, desiredModel: data.desiredModel, source: 'websocket' });
+              const out = await completeChat(data, { platform: data.platform, modelId: data.model, desiredModel: data.desiredModel, localFiles: isLocal, clientLeft: () => ws.readyState !== 1, source: 'websocket' });
               logActivity('prompt', {
                 source: 'websocket',
                 platform: out.platform,
@@ -3720,7 +3662,7 @@ function start() {
                 JSON.stringify({ type: 'RESPONSE', text: out.content, tool_calls: out.toolCalls, finish_reason: out.finishReason })
               );
             } else {
-              const clientFiles = (data.files || data.images || []).map((f, i) => resolveFileItem(f, i + 1)).filter(Boolean);
+              const clientFiles = data.files || data.images || [];
               const selection = selectTabFor({ modelId: data.model, platformHint: data.platform });
               console.log(
                 `\n\x1b[36m[Client WS] Routing request to ${selection.platform || 'default tab'} (Attachments: ${clientFiles.length})...\x1b[0m`
@@ -3728,7 +3670,8 @@ function start() {
               const resText = await sendPromptToChromeQueued(data.text || '', clientFiles, {
                 modelId: data.model,
                 desiredModel: data.desiredModel,
-                platform: data.platform
+                platform: data.platform,
+                localFiles: isLocal
               });
               logActivity('prompt', { source: 'websocket', platform: selection.platform, prompt: data.text || '', response: resText, elapsedMs: Date.now() - wsStarted });
               ws.send(JSON.stringify({ type: 'RESPONSE', text: resText }));
@@ -3780,15 +3723,11 @@ function start() {
       `Media Gateway:   POST /v1/images/generations, POST /v1/images/edits, GET /v1/media/quota`
     );
     console.log(`WebSocket Bridge: ws://localhost:${WS_PORT}`);
-    if (BIND_HOST) console.log(`Bind Host:       ${BIND_HOST}`);
+    console.log(`Accepts:         ${LOCAL_ONLY ? 'this machine only' : '\x1b[33mevery address that can reach it, no password\x1b[0m'} (BRIDGE_HOST=${BIND_HOST})`);
     console.log(`Safety Mode:     ${isSafeMode ? '\x1b[32mEnabled (1500ms pacing + humanized jitter)\x1b[0m' : '\x1b[33mDisabled (--fast active)\x1b[0m'}`);
     console.log(`Waiting for browser connection (Gemini / Gemini Enterprise / ChatGPT / Claude)...`);
   };
-  if (BIND_HOST) {
-    server.listen(WS_PORT, BIND_HOST, onListen);
-  } else {
-    server.listen(WS_PORT, onListen);
-  }
+  server.listen(WS_PORT, BIND_HOST, onListen);
 
   if (isNoRepl || !process.stdin.isTTY) {
     return;
@@ -3857,9 +3796,11 @@ function start() {
         }
       }
 
-      const fileObj = resolveFileItem(targetPath);
-      if (!fileObj) {
-        console.log(`\x1b[31m[File Error]\x1b[0m Could not locate or read file: ${targetPath}`);
+      let fileObj;
+      try {
+        fileObj = resolveFileItem(targetPath, 1, true);
+      } catch (err) {
+        console.log(`\x1b[31m[File Error]\x1b[0m ${err.message}`);
         rl.prompt();
         return;
       }

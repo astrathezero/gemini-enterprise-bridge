@@ -933,6 +933,17 @@ test('a password is redacted however the file or command writes it, and comes ba
   assert.equal(redactSecrets('12: SMTP_PASSWORD=made up four words').text, '12: SMTP_PASSWORD=[REDACTED]');
 });
 
+test('a password that already holds a marker is hidden around it, and comes back', () => {
+  const { restoreAll } = require('../lib/pii');
+  const marker = hideSecrets('DB_PASSWORD=made-up-1x').text.split('=')[1];
+  for (const input of [`DB_PASSWORD="Zx9qLm4t${marker}Kp7wRr2v"`, `DB_PASSWORD=Zx9qLm4t${marker}Kp7wRr2v`]) {
+    const { text } = hideSecrets(input);
+    assert.ok(text.includes(marker) && !/Zx9q|Kp7w/.test(text), text);
+    assert.equal(hideSecrets(text).text, text, 'hiding twice changes nothing');
+    assert.equal(restoreAll(text), restoreAll(input));
+  }
+});
+
 test('words and code that only look like a password stay readable', () => {
   for (const input of [
     "cache: 'no-cache', bypass: 'cache-control-1'",

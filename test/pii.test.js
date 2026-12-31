@@ -365,6 +365,20 @@ test('a time in milliseconds stays readable unless its check digit makes it a po
   }
 });
 
+test('more values than one long file holds all come back', () => {
+  const text = Array.from({ length: 6000 }, (_, i) => `user${i}@example.com`).join('\n');
+  const masked = maskPii(text).text;
+  assert.ok(!masked.includes('@example.com'));
+  assert.equal(unmaskPii(masked), text);
+});
+
+test('two values never share a token', () => {
+  const taken = tokenFor('PII_ID', 'first', new Map());
+  const other = tokenFor('PII_ID', 'first', new Map([[taken, 'second']]));
+  assert.notEqual(other, taken);
+  assert.equal(tokenFor('PII_ID', 'first', new Map([[taken, 'first']])), taken);
+});
+
 test('hasUnknownToken is true only for tokens the vault cannot turn back', () => {
   const vault = new Map();
   const { text } = maskPii('mail test.user@example.com', vault);

@@ -1,11 +1,11 @@
 /**
  * Universal Webchat Agent Bridge - Content Script
  * Supports: Gemini (gemini.google.com), Gemini Enterprise (vertexaisearch.cloud.google), ChatGPT (chatgpt.com, chat.openai.com), Claude (claude.ai)
- * Connects to local CLI orchestrator via ws://localhost:8765
+ * Connects to the local CLI orchestrator on ws://localhost (port 8765, or `port` in chrome.storage.local)
  */
 
 (() => {
-  const WS_URL = 'ws://localhost:8765';
+  let bridgePort = 8765;
   let socket = null;
   // Set by __geminiBridgeCleanup when this instance is replaced: a cleaned-up
   // instance must not reconnect, or two sockets from the same page fight over
@@ -2853,103 +2853,80 @@
     }
   }
 
+  // A file has this long to show up on the page, and this long to upload.
+  const ATTACH_SHOWN_MS = 25000;
+  const ATTACH_UPLOAD_MS = 120000;
+
+  /** Attaches every file, or throws: an answer about a file the webchat never got is worse than an error. */
   async function attachFiles(filesList) {
-    if (!Array.isArray(filesList) || filesList.length === 0) return true;
+    const logStatus = (log) => {
+      if (socket && socket.readyState === 1) socket.send(JSON.stringify({ type: 'STATUS', log, ...visibilityFields() }));
+    };
 
     for (let i = 0; i < filesList.length; i++) {
-      const item = filesList[i];
-      if (!item) continue;
-      const file = parseIncomingFile(item, i + 1);
-      if (!file) continue;
+      const file = parseIncomingFile(filesList[i], i + 1);
+      if (!file) throw new Error(`Attachment ${i + 1} has no readable content.`);
+      const countBefore = countAttachmentsInDOM();
+      logStatus(`Attaching file ${i + 1}/${filesList.length}: ${file.name} (${file.type}, ${file.size} bytes)...`);
 
-      try {
-        const countBefore = countAttachmentsInDOM();
-        if (socket && socket.readyState === 1) {
-          socket.send(
-            JSON.stringify({
-              type: 'STATUS',
-              log: `Attaching file ${i + 1}/${filesList.length}: ${file.name} (${file.type}, ${file.size} bytes)...`,
-              ...visibilityFields()
-            })
-          );
-        }
+      // Method 1: Find or open native File Input
+      const preferredFileInput =
+        typeof currentAdapter.findAttachmentInput === 'function' ? currentAdapter.findAttachmentInput() : null;
+      let fileInputs = preferredFileInput ? [preferredFileInput] : domQueryAll('input[type="file"]');
 
-        // Method 1: Find or open native File Input
-        const preferredFileInput =
-          typeof currentAdapter.findAttachmentInput === 'function' ? currentAdapter.findAttachmentInput() : null;
-        let fileInputs = preferredFileInput ? [preferredFileInput] : domQueryAll('input[type="file"]');
-
-        if (fileInputs.length === 0) {
-          const menuOpen = domQuery('.mat-mdc-menu-panel, [role="menu"], md-menu[open]');
-          if (!menuOpen) {
-            const attachBtn = findAttachButton();
-            if (attachBtn) {
-              attachBtn.click();
-              await bridgeSleep(500);
-              fileInputs = domQueryAll('input[type="file"]');
-            }
-          } else {
+      if (fileInputs.length === 0) {
+        const menuOpen = domQuery('.mat-mdc-menu-panel, [role="menu"], md-menu[open]');
+        if (!menuOpen) {
+          const attachBtn = findAttachButton();
+          if (attachBtn) {
+            attachBtn.click();
+            await bridgeSleep(500);
             fileInputs = domQueryAll('input[type="file"]');
           }
-        }
-
-        let assigned = false;
-        if (fileInputs.length > 0) {
-          const targetInput = pickBestFileInput(fileInputs, file);
-          if (targetInput) {
-            dispatchFileInput(targetInput, file);
-            assigned = true;
-          }
-        }
-
-        // Close menu if opened so input and buttons remain accessible
-        await closeUploadMenuIfOpen();
-
-        // Verification pause
-        await bridgeSleep(800);
-
-        // Method 2: Drag & drop fallback if not visible in DOM
-        if (countAttachmentsInDOM() <= countBefore) {
-          dispatchDragAndDrop(file, countBefore);
-          await bridgeSleep(600);
-        }
-
-        // Method 3: Clipboard paste fallback for images
-        if (countAttachmentsInDOM() <= countBefore && file.type.startsWith('image/')) {
-          dispatchClipboardPaste(file);
-          await bridgeSleep(600);
-        }
-
-        // Method 4: Wait for upload progress to settle
-        const uploadStart = Date.now();
-        while (Date.now() - uploadStart < 25000) {
-          if (countAttachmentsInDOM() > countBefore && !isUploadInProgress()) {
-            await bridgeSleep(500);
-            break;
-          }
-          await bridgeSleep(300);
-        }
-
-        if (socket && socket.readyState === 1) {
-          socket.send(
-            JSON.stringify({
-              type: 'STATUS',
-              log: `File ready: ${file.name} (${file.type}, ${file.size} bytes)`,
-              ...visibilityFields()
-            })
-          );
-        }
-      } catch (err) {
-        console.error('[Agent Bridge] File attachment error:', err);
-        if (socket && socket.readyState === 1) {
-          socket.send(JSON.stringify({ type: 'STATUS', log: `Failed to attach ${file.name}: ${err.message}`, ...visibilityFields() }));
+        } else {
+          fileInputs = domQueryAll('input[type="file"]');
         }
       }
+
+      const targetInput = fileInputs.length > 0 ? pickBestFileInput(fileInputs, file) : null;
+      if (targetInput) dispatchFileInput(targetInput, file);
+
+      // Close menu if opened so input and buttons remain accessible
+      await closeUploadMenuIfOpen();
+
+      // Verification pause
+      await bridgeSleep(800);
+
+      // Method 2: Drag & drop fallback if not visible in DOM
+      if (countAttachmentsInDOM() <= countBefore) {
+        dispatchDragAndDrop(file, countBefore);
+        await bridgeSleep(600);
+      }
+
+      // Method 3: Clipboard paste fallback for images
+      if (countAttachmentsInDOM() <= countBefore && file.type.startsWith('image/')) {
+        dispatchClipboardPaste(file);
+        await bridgeSleep(600);
+      }
+
+      // Method 4: Wait for upload progress to settle
+      const uploadStart = Date.now();
+      for (;;) {
+        const shown = countAttachmentsInDOM() > countBefore;
+        if (shown && !isUploadInProgress()) break;
+        if (Date.now() - uploadStart > (shown ? ATTACH_UPLOAD_MS : ATTACH_SHOWN_MS)) {
+          const what = shown ? 'is still uploading' : 'does not show up on the page';
+          logStatus(`Failed to attach ${file.name}: it ${what}`);
+          throw new Error(`Could not attach ${file.name} to ${platform}: it ${what}.`);
+        }
+        await bridgeSleep(300);
+      }
+      await bridgeSleep(500);
+      logStatus(`File ready: ${file.name} (${file.type}, ${file.size} bytes)`);
     }
 
     // Safety settle delay for input box
     await bridgeSleep(800);
-    return true;
   }
 
   const FAST_INJECT_LINES = 40;
@@ -4402,7 +4379,7 @@
       return;
     }
     try {
-      socket = new WebSocket(WS_URL);
+      socket = new WebSocket(`ws://localhost:${bridgePort}`);
     } catch {
       setStatus('disconnected');
       setTimeout(connect, nextReconnectDelay());
@@ -4573,6 +4550,14 @@
     try { badge.remove(); } catch {}
   };
 
+  // The setting the background worker uses too.
+  async function loadBridgePort() {
+    try {
+      const { port } = await chrome.storage.local.get({ port: bridgePort });
+      bridgePort = port;
+    } catch {}
+  }
+
   reportEnterpriseHomeUrl();
-  connect();
+  loadBridgePort().then(connect);
 })();

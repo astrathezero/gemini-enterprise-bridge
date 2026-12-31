@@ -13,13 +13,11 @@ const {
   DEFAULT_CODER_FREE_FALLBACKS,
   CODER_HYDROGEN,
   HYDROGEN_SOFT_CAP_TOKENS,
-  HYDROGEN_SKIP_PER_DAY_PCT,
   hydrogenCycleStart,
   hydrogenUsageCycle,
   hydrogenSoftCapTokens,
   shouldSoftGuardHydrogen,
   isEnterpriseQuotaError,
-  MONTHLY_RESERVE_PCT,
   WEEKLY_LOW_REMAINING_PCT,
   ZONE_GREEN_FACTOR,
   FREE_SOFT_GUARD_RATIO,
@@ -36,14 +34,11 @@ const {
   parseQuotaWindows,
   parseMonthlyQuota,
   daysUntil,
-  monthlyQuotaPerDay,
-  isLowMonthlyQuota,
   pruneSnapshots,
   computeBurnRate,
   quotaZone,
   coderChainForZone,
   isServerPlan,
-  coderChainFor,
   isExcludedFreeModel,
   freeModelsFromList,
   orderFreeFallbacks,
@@ -168,68 +163,6 @@ test('daysUntil: future date returns day count, past or invalid returns 0', () =
   assert.equal(daysUntil('2026-12-18T00:00:00Z', now), 0);
   assert.equal(daysUntil('not-a-date', now), 0);
   assert.equal(daysUntil(null, now), 0);
-});
-
-test('isLowMonthlyQuota: strictly below 3 percent per day of usable quota and 2 percent reserve floor', () => {
-  const now = new Date('2026-12-19T00:00:00Z');
-  const resetsAt = '2027-01-08T00:00:00Z';
-  const quota = (remainingPct) => ({ remainingPct, resetsAt });
-  assert.equal(MONTHLY_RESERVE_PCT, 2);
-  // usable = remainingPct - 2 over 20 days: 62 -> 3.0/day, 61.9 -> 2.995/day
-  assert.equal(isLowMonthlyQuota(quota(28), now), true);
-  assert.equal(isLowMonthlyQuota(quota(72), now), false);
-  assert.equal(isLowMonthlyQuota(quota(62), now), false);
-  assert.equal(isLowMonthlyQuota(quota(61.9), now), true);
-  assert.equal(isLowMonthlyQuota(quota(2), now), true);
-  assert.equal(isLowMonthlyQuota(quota(1.5), now), true);
-  assert.equal(isLowMonthlyQuota({ remainingPct: 2, resetsAt: '2027-02-08T00:00:00Z' }, now), true);
-  assert.equal(isLowMonthlyQuota(null, now), false);
-  assert.equal(isLowMonthlyQuota(undefined, now), false);
-  assert.equal(isLowMonthlyQuota({ remainingPct: 28, resetsAt: '2026-12-18T00:00:00Z' }, now), false);
-  assert.deepEqual(
-    coderChainFor({ now, quota: quota(28) }),
-    {
-      coder: DEEPSEEK_FREE,
-      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
-    }
-  );
-  assert.deepEqual(
-    coderChainFor({ now, quota: quota(2) }),
-    {
-      coder: DEEPSEEK_FREE,
-      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
-    }
-  );
-  assert.equal(monthlyQuotaPerDay(quota(62), now), 3.0);
-  assert.equal(monthlyQuotaPerDay(quota(61.9), now), 59.9 / 20);
-  assert.equal(monthlyQuotaPerDay(quota(1), now), 0);
-  assert.equal(monthlyQuotaPerDay(null, now), null);
-  assert.equal(monthlyQuotaPerDay({ remainingPct: NaN, resetsAt }, now), null);
-  assert.equal(monthlyQuotaPerDay({ remainingPct: 72, resetsAt: 'not-a-date' }, now), null);
-  assert.equal(monthlyQuotaPerDay({ remainingPct: 72, resetsAt: '2026-12-18T00:00:00Z' }, now), null);
-
-  assert.deepEqual(
-    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 62, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
-    {
-      coder: DEEPSEEK_FREE,
-      fallbacks: chainFallbacks([DEEPSEEK_GO, EMBER_GO])
-    }
-  );
-  assert.deepEqual(
-    coderChainFor({ now: PEAK_NOW, quota: { remainingPct: 62, resetsAt: '2027-01-10T02:00:00Z' } }),
-    {
-      coder: DEEPSEEK_FREE,
-      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
-    }
-  );
-  assert.deepEqual(
-    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 61.9, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
-    coderChainForZone({ now: OFF_PEAK_NOW, zone: 'red' })
-  );
-  assert.deepEqual(
-    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 60, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
-    coderChainForZone({ now: OFF_PEAK_NOW, zone: 'red' })
-  );
 });
 
 test('parseQuotaWindows: reads monthly and weekly windows from opencode-go entry', () => {
@@ -417,38 +350,6 @@ test('coderChainForZone: Daily Free First for every zone (red, yellow, green)', 
     coder: DEEPSEEK_FREE,
     fallbacks: [EMBER_GO]
   });
-});
-
-test('coderChainFor: skips Hydrogen in green zone when usable monthly perDay > 3.5%', () => {
-  assert.equal(HYDROGEN_SKIP_PER_DAY_PCT, 3.5);
-  const highQuota = { remainingPct: 73, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW };
-  assert.deepEqual(coderChainFor({ now: OFF_PEAK_NOW, quota: highQuota }), {
-    coder: DEEPSEEK_FREE,
-    fallbacks: [DEEPSEEK_GO, EMBER_GO]
-  });
-  assert.deepEqual(coderChainFor({ now: PEAK_NOW, quota: highQuota }), {
-    coder: DEEPSEEK_FREE,
-    fallbacks: [EMBER_GO, DEEPSEEK_GO]
-  });
-  // Boundary: 72% -> 70 / 20 = 3.5%/day, not strictly greater than 3.5, keeps Hydrogen.
-  assert.deepEqual(
-    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 72, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
-    {
-      coder: DEEPSEEK_FREE,
-      fallbacks: chainFallbacks([DEEPSEEK_GO, EMBER_GO])
-    }
-  );
-  assert.deepEqual(coderChainFor({ now: OFF_PEAK_NOW, quota: null }), {
-    coder: DEEPSEEK_FREE,
-    fallbacks: chainFallbacks([DEEPSEEK_GO, EMBER_GO])
-  });
-  assert.deepEqual(
-    coderChainFor({ now: OFF_PEAK_NOW, quota: { remainingPct: 28, resetsAt: QUOTA_RESET_20D_AFTER_DEFAULT_NOW } }),
-    {
-      coder: DEEPSEEK_FREE,
-      fallbacks: chainFallbacks([EMBER_GO, DEEPSEEK_GO])
-    }
-  );
 });
 
 test('parseArgs: time-dependent defaults for injected off-peak and on-peak instants', () => {
@@ -655,6 +556,14 @@ test('parseVerdict: APPROVED and CHANGES with a fix plan', () => {
   // fallback: bare word, markers stripped
   assert.equal(parseVerdict('[[review]] verdict: CHANGES please').verdict, 'CHANGES');
   assert.equal(parseVerdict('no verdict here').verdict, null);
+  assert.equal(parseVerdict('Looks good.\n\n**APPROVED**').verdict, 'APPROVED');
+  assert.equal(parseVerdict('Verdict: approved.').verdict, 'APPROVED');
+  // anything short of a clear yes does not approve
+  assert.equal(parseVerdict('NOT APPROVED').verdict, null);
+  assert.equal(parseVerdict('This can be APPROVED once the tests pass.').verdict, null);
+  assert.equal(parseVerdict('```verdict\nNOT APPROVED\n```').verdict, null);
+  assert.equal(parseVerdict('```verdict\nCHANGES, not APPROVED yet\n```').verdict, 'CHANGES');
+  assert.equal(parseVerdict('```verdict\nAPPROVED - no changes needed\n```').verdict, 'APPROVED');
 });
 
 test('bridge helpers: enterprise tab detection and status URL', () => {
@@ -1302,7 +1211,7 @@ if (cmd === 'run') {
   process.stdout.write(JSON.stringify({ id, status: 'completed' }) + '\\n');
 } else if (cmd === 'inspect') {
   const id = positional()[1];
-  process.stdout.write(JSON.stringify({ Status: 'completed', Model: id === 'coder-1' ? 'code-model' : 'plan-model', Mode: 'build' }) + '\\n');
+  process.stdout.write(JSON.stringify({ Status: process.env.FAKE_PASEO_INSPECT_STATUS || 'completed', Model: id === 'coder-1' ? 'code-model' : 'plan-model', Mode: 'build' }) + '\\n');
 } else if (cmd === 'stop') {
   process.stdout.write(JSON.stringify({ ok: true }) + '\\n');
 } else if (cmd === 'usage') {
@@ -2005,6 +1914,7 @@ test('integration: --plan-only never calls the coder', async (t) => {
 test('integration: --review CHANGES then APPROVED sends exactly one follow-up to the coder', async (t) => {
   const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
   const bridge = await startFakeBridge(t);
+  fs.appendFileSync(path.join(dir, 'README.md'), 'my own unfinished edit\n');
 
   const r = await runRelay({
     args: ['review me', '--cwd', dir, '--bridge', bridge, '--yes', '--review', '--rounds', '2', '--test', 'test -f implemented.txt'],
@@ -2018,6 +1928,8 @@ test('integration: --review CHANGES then APPROVED sends exactly one follow-up to
   const plannerSends = sends.filter((a) => a.includes('planner-1'));
   assert.equal(coderSends.length, 1, 'one fix follow-up to the coder');
   assert.equal(plannerSends.length, 2, 'two review rounds');
+  assert.match(plannerSends[0].join(' '), /\+implemented\n/, 'the reviewer sees the new file');
+  assert.doesNotMatch(plannerSends[0].join(' '), /my own unfinished edit/, 'but not what was there before');
   assert.match(coderSends[0].join(' '), /Fix the missing edge case/);
   assert.match(r.stdout, /verdict \(round 1\): CHANGES/);
   assert.match(r.stdout, /verdict \(round 2\): APPROVED/);
@@ -2678,6 +2590,49 @@ test('integration: status "timeout" gives exit 3 and starts no second model', as
   const calls = readCalls(callsFile);
   const buildRuns = calls.filter((a) => a[0] === 'run' && a.includes('--mode') && a[a.indexOf('--mode') + 1] === 'build');
   assert.equal(buildRuns.length, 1);
+});
+
+test('integration: the folder stays locked while a coder that timed out still works', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-lock-test-'));
+  t.after(() => fs.rmSync(lockDir, { recursive: true, force: true }));
+  const relay = (env) =>
+    runRelay({
+      args: ['Create implemented.txt', '--code-only', '--cwd', dir],
+      cwd: dir, fakeBin, callsFile, stateFile,
+      env: { RELAY_LOCK_DIR: lockDir, ...env }
+    });
+  const runs = () => readCalls(callsFile).filter((a) => a[0] === 'run').length;
+
+  assert.equal((await relay({ FAKE_PASEO_CODER_STATUS: '1:timeout' })).code, 3);
+  const second = await relay({ FAKE_PASEO_INSPECT_STATUS: 'running' });
+  assert.equal(second.code, 3, second.stderr);
+  assert.match(second.stderr, /agent coder-1/);
+  assert.equal(runs(), 1, 'no second coder');
+
+  const third = await relay({ FAKE_PASEO_INSPECT_STATUS: 'idle' });
+  assert.equal(third.code, 0, third.stderr);
+  assert.equal(runs(), 2);
+  assert.deepEqual(fs.readdirSync(lockDir), []);
+});
+
+test('integration: relays that find the same stale lock start one coder', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-lock-test-'));
+  t.after(() => fs.rmSync(lockDir, { recursive: true, force: true }));
+  const hash = crypto.createHash('sha256').update(path.resolve(dir)).digest('hex').slice(0, 16);
+  fs.writeFileSync(path.join(lockDir, `${hash}.lock`), JSON.stringify({ pid: null, agentId: 'coder-0', cwd: dir }));
+  const results = await Promise.all(
+    [1, 2, 3, 4].map(() =>
+      runRelay({
+        args: ['Create implemented.txt', '--code-only', '--cwd', dir, '--test', 'sleep 2'],
+        cwd: dir, fakeBin, callsFile, stateFile,
+        env: { RELAY_LOCK_DIR: lockDir }
+      })
+    )
+  );
+  assert.deepEqual(results.map((r) => r.code).sort(), [0, 3, 3, 3], results.map((r) => r.stderr).join('\n'));
+  assert.equal(readCalls(callsFile).filter((a) => a[0] === 'run').length, 1);
 });
 
 test('integration: a coder that waits for an answer is stopped, its quota text counts, the next model runs', async (t) => {

@@ -75,7 +75,7 @@ const {
   coderFixPrompt,
   reviewPrompt
 } = require('../lib/relay');
-const { statePath } = require('../lib/statedir');
+const { freeStateFilePath, loadFreeState, writeFreeState, envPositiveNumber, readBridgeUsageLog } = require('../lib/free-state');
 
 const PASEO_BIN = process.env.PASEO_BIN || 'paseo';
 
@@ -127,45 +127,59 @@ function isPidAlive(pid) {
   }
 }
 
-function acquireCwdLock({ cwd, title }) {
+const FINISHED_AGENT_STATES = new Set(['completed', 'idle', 'done', 'success', 'closed', 'error']);
+
+/** Who holds the lock with this content: a relay that runs, or a coder that a relay left running. Null when nobody. */
+async function lockHolder(content) {
+  let held;
+  try {
+    held = JSON.parse(content) || {};
+  } catch {
+    return null;
+  }
+  if (isPidAlive(Number(held.pid))) return `pid ${held.pid}`;
+  if (!held.agentId) return null;
+  try {
+    const { Status: state } = parseJsonOutput(await paseo(['inspect', held.agentId, '--json']));
+    return FINISHED_AGENT_STATES.has(String(state).toLowerCase()) ? null : `agent ${held.agentId}`;
+  } catch {
+    return null; // paseo does not know it any more
+  }
+}
+
+function lockContent(fields) {
+  return `${JSON.stringify({ pid: process.pid, ...fields, startedAt: new Date().toISOString() })}\n`;
+}
+
+function readLock(lockFile) {
+  try {
+    return fs.readFileSync(lockFile, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function acquireCwdLock({ cwd, title }) {
   const { lockDir, lockFile } = cwdLockPath(cwd);
   fs.mkdirSync(lockDir, { recursive: true });
-  const payload = JSON.stringify({
-    pid: process.pid,
-    cwd,
-    title: title || '',
-    startedAt: new Date().toISOString()
-  }) + '\n';
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const own = lockContent({ cwd, title: title || '' });
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const fd = fs.openSync(lockFile, 'wx');
-      try {
-        fs.writeFileSync(fd, payload, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      return { acquired: true, lockFile };
+      fs.writeFileSync(lockFile, own, { flag: 'wx' });
     } catch (err) {
       if (!err || err.code !== 'EEXIST') throw err;
-      let existing = null;
-      try {
-        existing = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-      } catch {
-        existing = null;
-      }
-      const existingPid = existing && Number(existing.pid);
-      if (existingPid && isPidAlive(existingPid)) {
-        return { acquired: false, pid: existingPid, lockFile };
-      }
-      try { fs.unlinkSync(lockFile); } catch {}
+      const content = readLock(lockFile);
+      const holder = await lockHolder(content);
+      if (holder) return { acquired: false, holder };
+      // Another relay may have replaced the stale lock while paseo was asked.
+      if (content !== null && readLock(lockFile) === content) fs.rmSync(lockFile, { force: true });
+      continue;
     }
+    // One that saw the same stale lock may still remove this one: the last to write keeps the folder.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (readLock(lockFile) === own) return { acquired: true, lockFile };
   }
-  let fallbackPid = 'unknown';
-  try {
-    const existing = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
-    if (existing && existing.pid) fallbackPid = existing.pid;
-  } catch {}
-  return { acquired: false, pid: fallbackPid, lockFile };
+  return { acquired: false, holder: 'another relay that started at the same moment' };
 }
 
 function releaseCwdLock(lockFile) {
@@ -598,75 +612,6 @@ function writeUsageSnapshots(file, snapshots) {
   }
 }
 
-// Persisted free-pool exhaustion and calibration. RELAY_FREE_STATE_FILE
-// overrides the default path.
-function freeStateFilePath() {
-  const override = process.env.RELAY_FREE_STATE_FILE;
-  if (override && override.trim()) return override;
-  return path.join(os.homedir(), '.cache', 'relay', 'opencode-free-state.json');
-}
-
-function emptyFreeState() {
-  return { exhaustedPools: {}, calibration: {} };
-}
-
-function loadFreeState(file) {
-  try {
-    const raw = fs.readFileSync(file, 'utf8').trim();
-    if (!raw) return emptyFreeState();
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return emptyFreeState();
-    return {
-      ...parsed,
-      exhaustedPools: parsed.exhaustedPools && typeof parsed.exhaustedPools === 'object'
-        ? parsed.exhaustedPools
-        : {},
-      calibration: parsed.calibration && typeof parsed.calibration === 'object'
-        ? parsed.calibration
-        : {}
-    };
-  } catch {
-    return emptyFreeState();
-  }
-}
-
-function writeFreeState(file, state) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`);
-  } catch {
-    // best effort only
-  }
-}
-
-function envPositiveNumber(name) {
-  const raw = process.env[name];
-  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : null;
-}
-
-// Bridge usage log for the Hydrogen daily soft cap since 15:00 Bangkok: BRIDGE_USAGE_LOG
-// (0/off/false/no/none disables it) or usage.jsonl in the bridge's state folder.
-function bridgeUsageLogPath() {
-  const override = process.env.BRIDGE_USAGE_LOG;
-  if (override !== undefined && override !== null && String(override).trim() !== '') {
-    if (/^(0|off|false|no|none)$/i.test(String(override).trim())) return null;
-    return path.resolve(String(override).trim());
-  }
-  return statePath('usage.jsonl');
-}
-
-function readBridgeUsageLog() {
-  const file = bridgeUsageLogPath();
-  if (!file) return '';
-  try {
-    return fs.readFileSync(file, 'utf8');
-  } catch {
-    return '';
-  }
-}
-
 // Per-pool usage from `opencode stats --days 0 --models --cost --json`, used
 // by the soft guard. RELAY_OPENCODE_STATS_JSON supplies raw output instead of
 // running the CLI; empty or {} disables the lookup. Never fails the run.
@@ -718,9 +663,9 @@ async function main(argv) {
     return 1;
   }
 
-  const lock = acquireCwdLock({ cwd, title: opts.title || opts.task });
+  const lock = await acquireCwdLock({ cwd, title: opts.title || opts.task });
   if (!lock.acquired) {
-    console.error(`relay: another coder is already running for ${cwd} (pid ${lock.pid}); do not start another coder`);
+    console.error(`relay: another coder is already running for ${cwd} (${lock.holder}); do not start another coder`);
     return 3;
   }
   activeLockFile = lock.lockFile;
@@ -732,7 +677,6 @@ async function main(argv) {
   let planPath = null;
   let coderTitle;
   let coderPromptText;
-  let workTreeSnapshot = null;
 
   if (opts.codeOnly) {
     plan = opts.task === '-' ? await readStdin() : opts.task;
@@ -743,7 +687,6 @@ async function main(argv) {
     const titleSource = opts.title || plan.split(/\r?\n/).find((line) => line.trim()) || '';
     coderTitle = makeTitle('code', titleSource);
     coderPromptText = coderPrompt('', plan);
-    workTreeSnapshot = await snapshotWorkTree(cwd);
   } else {
     const planResult = await makePlan(opts, cwd);
     if (planResult.exitCode !== undefined) return planResult.exitCode;
@@ -751,6 +694,7 @@ async function main(argv) {
     coderTitle = makeTitle('code', opts.task);
     coderPromptText = coderPrompt(opts.task, plan);
   }
+  const workTreeSnapshot = await snapshotWorkTree(cwd);
 
   // 4. Code.
   if (!opts.coderExplicit && !opts.coderFallbackExplicit) {
@@ -845,6 +789,13 @@ async function main(argv) {
   // file is only written after a real free usage limit error in this run.
   const freeStateFile = freeStateFilePath();
   let freeState = loadFreeState(freeStateFile);
+  const saveFreeState = () => {
+    try {
+      writeFreeState(freeStateFile, freeState);
+    } catch {
+      // best effort only
+    }
+  };
   const statsUsage = await resolveFreeStatsUsage();
   const freeStepLimitOverride = envPositiveNumber('RELAY_FREE_STEP_LIMIT');
   const freeTokenLimitOverride = envPositiveNumber('RELAY_FREE_TOKEN_LIMIT');
@@ -938,6 +889,8 @@ async function main(argv) {
         const runningId = err.agentId || activeAgentId || 'unknown';
         console.error(`relay: coder ${runningId} is still running (status: timeout); do not start another coder`);
         console.error(`relay: wait for it with: paseo wait ${runningId} --timeout 840`);
+        // The folder stays locked until that coder is done.
+        fs.writeFileSync(activeLockFile, lockContent({ pid: null, agentId: runningId, cwd }));
         return 3;
       }
       failures.push({ provider, error: err });
@@ -950,14 +903,14 @@ async function main(argv) {
           provider,
           reason: err.message
         });
-        writeFreeState(freeStateFile, freeState);
+        saveFreeState();
       } else if (pool && isRateLimitOrQuotaError(err.message)) {
         freeState = recordModelExhausted(freeState, provider, {
           now,
           until: '1h',
           reason: err.message
         });
-        writeFreeState(freeStateFile, freeState);
+        saveFreeState();
       }
       if (provider === CODER_HYDROGEN && isEnterpriseQuotaError(err.message)) {
         const quota = await enterpriseQuota(opts.bridge);
@@ -975,7 +928,7 @@ async function main(argv) {
           until: (quota && quota.blockedUntil) || nextUtcMidnight(now),
           reason: err.message
         });
-        writeFreeState(freeStateFile, freeState);
+        saveFreeState();
       }
       if (index < attempts.length) {
         const next = attempts[index];
@@ -1022,8 +975,7 @@ async function main(argv) {
   if (opts.review) {
     for (let round = 1; round <= opts.rounds; round++) {
       console.log(`[3/4] reviewing (round ${round}/${opts.rounds}) with ${shortModel(opts.planner)}…`);
-      const diffStat = await git(['diff', '--stat'], cwd);
-      const diff = await git(['diff'], cwd);
+      const { diffStat, newFiles, diff } = await collectWorkTreeDiff(workTreeSnapshot, cwd);
       let testResult = null;
       if (opts.testCommand) {
         console.log(`[3/4] running test command: ${opts.testCommand}`);
@@ -1032,7 +984,7 @@ async function main(argv) {
       const prompt = reviewPrompt({
         task: opts.task,
         plan,
-        diffStat: capHead(diffStat, 40000),
+        diffStat: capHead([diffStat, ...newFiles].filter(Boolean).join('\n'), 40000),
         diff: capHead(diff, 40000),
         testResult
       });

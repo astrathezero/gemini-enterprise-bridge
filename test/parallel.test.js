@@ -110,16 +110,17 @@ function post(port, body) {
  * Mock webchat tab. `answer(text)` returns the reply (or { error, errorType }).
  * Every prompt is logged in the shared `events` list with start/end times.
  */
-function mockTab(port, events, { name, tabId = null, delayMs = 300, answer, capabilities = ['threads', 'prompt-ids'] }) {
-  const tab = { name, url: `https://gemini.google.com/app`, seq: 0, prompts: [], ws: null, onPrompt: null };
+function mockTab(port, events, { name, tabId = null, delayMs = 300, answer, capabilities = ['threads', 'prompt-ids'], platform = 'Gemini' }) {
+  const base = platform === 'ChatGPT' ? 'https://chatgpt.com/c' : 'https://gemini.google.com/app';
+  const tab = { name, url: base, seq: 0, prompts: [], ws: null, onPrompt: null };
   tab.connect = async () => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`);
     await new Promise((r) => ws.on('open', r));
     ws.send(
       JSON.stringify({
         type: 'HELLO',
-        platform: 'Gemini',
-        model: 'Gemini Test',
+        platform,
+        model: `${platform} Test`,
         url: tab.url,
         capabilities: tabId === null ? capabilities : [...capabilities, 'tab-id'],
         ...(tabId === null ? {} : { tabId })
@@ -129,7 +130,7 @@ function mockTab(port, events, { name, tabId = null, delayMs = 300, answer, capa
       const msg = JSON.parse(raw);
       if (msg.type !== 'PROMPT') return;
       const thread = msg.thread || { mode: 'current' };
-      if (thread.mode === 'new') tab.url = `https://gemini.google.com/app/${name}-c${++tab.seq}`;
+      if (thread.mode === 'new') tab.url = `${base}/${name}-c${++tab.seq}`;
       else if (thread.mode === 'continue' && thread.url) tab.url = thread.url;
       const event = { tab: name, text: msg.text, thread, url: tab.url, start: Date.now(), end: null };
       events.push(event);
@@ -293,6 +294,25 @@ test('a tab that reports busy is skipped and the request runs on another tab', a
       ['busy', 'free'],
       'tried the busy tab first, then retried on the free one'
     );
+  });
+});
+
+test('conversations of two platforms do not wait for each other', async () => {
+  await withBridge(async ({ port, track }) => {
+    const events = [];
+    const history = {};
+    for (const [platform, model] of [['Gemini Enterprise', 'gemini-enterprise'], ['ChatGPT', 'chatgpt-web']]) {
+      const tab = mockTab(port, events, { name: platform, platform, tabId: 60 + events.length, answer: echo, delayMs: 400 });
+      track(tab);
+      await tab.connect();
+      const first = [{ role: 'user', content: `${platform} turn 1` }];
+      const r = await post(port, { model, messages: first });
+      history[model] = [...first, r.json.choices[0].message, { role: 'user', content: `${platform} turn 2` }];
+    }
+    const results = await Promise.all(Object.entries(history).map(([model, messages]) => post(port, { model, messages })));
+    // The first conversation of each platform has the same number.
+    assert.deepEqual(results.map((r) => r.headers['x-bridge-thread']), ['continue', 'continue']);
+    assert.ok(overlaps(events[2], events[3]), 'both second turns ran at the same time');
   });
 });
 
