@@ -1251,3 +1251,75 @@ function ledgerstateVideoSuccessCount(ledger) {
     (event) => event.pool === 'flow:video_credits' && event.event === 'success'
   ).length;
 }
+
+test('Flow image unusual_activity pauses Flow for 24 hours across images, video, and other accounts', async (t) => {
+  const { ledger } = makeLedger(t);
+  syncSixProfileScenario(ledger);
+  const calls = [];
+  const worker = {
+    async generate(payload) {
+      calls.push(payload.profile);
+      throw new MediaGatewayError('refused', {
+        status: 503,
+        code: 'unusual_activity',
+        details: { google_code: 'PUBLIC_ERROR_UNUSUAL_ACTIVITY' }
+      });
+    }
+  };
+  const router = makeRouter(ledger, worker);
+
+  await assert.rejects(
+    () => router.generate({ model: 'flow/nano-banana-2.1', prompt: 'test' }, NOW),
+    (err) => err instanceof MediaGatewayError && err.code === 'unusual_activity'
+  );
+  assert.deepEqual(calls, ['acct_free_1']);
+
+  await assert.rejects(
+    () => router.generate({ model: 'flow/nano-banana-2.1', prompt: 'test' }, NOW),
+    (err) => err instanceof MediaGatewayError && err.status === 503 && err.code === 'flow_on_hold'
+  );
+  assert.deepEqual(calls, ['acct_free_1']);
+
+  assert.throws(
+    () => router.planVideoCandidates({ model: 'flow/veo-3.1-lite', duration: 8, prompt: 'test' }, NOW),
+    (err) => err instanceof MediaGatewayError && err.code === 'video_on_hold'
+  );
+
+  const later = NOW + 25 * HOUR;
+  assert.equal(ledger.getFlowHold(null, later), null);
+  assert.ok(router.selectCandidates({ model: 'flow/nano-banana-2.1' }, later).length > 0);
+});
+
+test('image-auto skips Flow and routes to Gemini Web while Flow is on hold', async (t) => {
+  const { ledger } = makeLedger(t);
+  syncSixProfileScenario(ledger);
+  ledger.holdFlow({ profile: 'acct_free_1', reason: 'test_hold', nowMs: NOW });
+  const calls = [];
+  const worker = {
+    async generate(payload) {
+      calls.push(payload);
+      return { job_id: 'job_test_gemini' };
+    }
+  };
+  const router = makeRouter(ledger, worker);
+
+  const result = await router.generate({ model: 'image-auto', prompt: 'test' }, NOW);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].platform, 'gemini_web');
+  assert.equal(result.routing.platform, 'gemini_web');
+});
+
+test('syncProbeResults unusual_activity sets flow_hold for 24 hours without needing login', (t) => {
+  const { ledger } = makeLedger(t);
+  ledger.syncProbeResults(
+    [{ profile: 'plus_1', plan: 'AI Plus', status: 'unusual_activity', error: 'PUBLIC_ERROR_UNUSUAL_ACTIVITY' }],
+    NOW
+  );
+  const summary = ledger.getQuotaSummary(NOW);
+  const p = summary.profiles.plus_1;
+  assert.equal(p.needs_login, false);
+  assert.equal(p.flow_hold.reason, 'PUBLIC_ERROR_UNUSUAL_ACTIVITY');
+  assert.equal(p.flow_hold.until, new Date(NOW + 24 * HOUR).toISOString());
+  assert.equal(ledger.getFlowHold('plus_1', NOW + 23 * HOUR) !== null, true);
+  assert.equal(ledger.getFlowHold('plus_1', NOW + 25 * HOUR), null);
+});
