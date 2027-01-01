@@ -55,7 +55,6 @@ const {
   isFreeUsageLimitError,
   isEnterpriseQuotaError,
   CODER_HYDROGEN,
-  hydrogenUsageCycle,
   hydrogenSoftCapTokens,
   shouldSoftGuardHydrogen,
   nextUtcMidnight,
@@ -75,7 +74,7 @@ const {
   coderFixPrompt,
   reviewPrompt
 } = require('../lib/relay');
-const { freeStateFilePath, loadFreeState, writeFreeState, envPositiveNumber, readBridgeUsageLog } = require('../lib/free-state');
+const { freeStateFilePath, loadFreeState, writeFreeState, envPositiveNumber, hydrogenUsage } = require('../lib/free-state');
 
 const PASEO_BIN = process.env.PASEO_BIN || 'paseo';
 
@@ -854,7 +853,7 @@ async function main(argv) {
     // Hydrogen soft cap: skip to Paid Go once the sent tokens since
     // 15:00 Bangkok reach the daily cap.
     if (provider === CODER_HYDROGEN && !named) {
-      const usage = hydrogenUsageCycle(readBridgeUsageLog(), now);
+      const usage = await hydrogenUsage(opts.bridge, now);
       const limit = hydrogenSoftCapTokens(envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT'));
       const guard = shouldSoftGuardHydrogen({ sentTokens: usage.sentTokens, limit });
       if (guard.guarded) {

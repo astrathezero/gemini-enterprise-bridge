@@ -42,6 +42,7 @@ function createBackgroundHarness({ stored = {}, existingTabs = [], sendMessageIm
   const updatedTabs = [];
   const reloadedTabs = [];
   const sentTabMessages = [];
+  const extensionReloads = [];
   const intervals = new Map();
   let nextIntervalId = 1;
   let runtimeMessageListener = null;
@@ -87,7 +88,9 @@ function createBackgroundHarness({ stored = {}, existingTabs = [], sendMessageIm
           runtimeMessageListener = fn;
         }
       },
-      reload: () => {}
+      reload: () => {
+        extensionReloads.push({ ...storageData });
+      }
     },
     tabs: {
       query: async ({ url }) => {
@@ -198,6 +201,7 @@ function createBackgroundHarness({ stored = {}, existingTabs = [], sendMessageIm
     updatedTabs,
     reloadedTabs,
     sentTabMessages,
+    extensionReloads,
     fireIntervals: (ms) => {
       for (const entry of [...intervals.values()]) {
         if (entry.ms === ms) entry.cb();
@@ -235,6 +239,31 @@ test('background.js stores the reported Enterprise home URL (query/session strip
   const res = await h.ctx.openOrFocusWebchat('Gemini Enterprise');
   assert.equal(res.opened, true);
   assert.equal(h.createdTabs[0].url, 'https://vertexaisearch.cloud.google/us/home/cid/xyz-789');
+});
+
+test('background.js reloads itself for changed files only while no webchat tab is in use', async () => {
+  let state = { ok: true, busy: true };
+  const h = createBackgroundHarness({
+    existingTabs: [{ id: 5, url: 'https://vertexaisearch.cloud.google/us/home/cid/x' }],
+    sendMessageImpl: async () => state
+  });
+  const ask = () => h.ctx.handleCommand({ type: 'RELOAD_EXTENSION', build: 'new', whenIdle: true });
+  await ask();
+  state = { ok: true, busy: false, hasUnsentInput: true };
+  await ask();
+  assert.equal(h.extensionReloads.length, 0);
+  state = { ok: true, busy: false, hasUnsentInput: false };
+  await ask();
+  assert.equal(h.extensionReloads.length, 1);
+  assert.equal(h.extensionReloads[0].build, 'new', 'stored first, so the bridge does not ask again');
+
+  // The next start of the extension: it came back, and the tabs get the new page script.
+  const next = createBackgroundHarness({
+    stored: { ...h.extensionReloads[0] },
+    existingTabs: [{ id: 5, url: 'https://vertexaisearch.cloud.google/us/home/cid/x' }]
+  });
+  await waitFor(() => next.reloadedTabs.length);
+  assert.deepEqual([next.storageData.reloadWorks, next.storageData.pendingTabReload], [true, false]);
 });
 
 test('background.js ignores home URL reports from other hosts', async () => {

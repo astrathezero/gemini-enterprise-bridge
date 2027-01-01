@@ -10,6 +10,7 @@
 const { WebSocketServer } = require('ws');
 const readline = require('readline');
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const tools = require('./tools');
@@ -26,6 +27,8 @@ const compact = require('./lib/compact');
 const suggestionsLib = require('./lib/suggestions');
 const pii = require('./lib/pii');
 const usageLib = require('./lib/usage');
+const { hydrogenUsageCycle } = require('./lib/relay');
+const { readBridgeUsageLog } = require('./lib/free-state');
 const { BlockedPromptStore, resolveBlockedDir } = require('./lib/blocked');
 const { TabPool, ThreadLocks } = require('./lib/tabpool');
 const accounts = require('./lib/accounts');
@@ -1302,8 +1305,42 @@ function requestExtensionTab(platform) {
 /** Every browser loads the extension from the same folder, so all of them reload it. */
 function reloadExtension() {
   const sockets = openControllers();
-  for (const ws of sockets) ws.send(JSON.stringify({ type: 'RELOAD_EXTENSION' }));
+  for (const ws of sockets) ws.send(JSON.stringify({ type: 'RELOAD_EXTENSION', build: EXTENSION_BUILD }));
   return sockets.length > 0;
+}
+
+/** Names the extension's files as they were when the bridge started; '' when they are not here. */
+const EXTENSION_BUILD = (() => {
+  const dir = path.join(__dirname, 'chrome-extension');
+  const hash = crypto.createHash('sha256');
+  try {
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (/\.js(on)?$/.test(name)) hash.update(name).update(fs.readFileSync(path.join(dir, name)));
+    }
+  } catch {
+    return '';
+  }
+  return hash.digest('hex').slice(0, 12);
+})();
+
+/**
+ * Has a browser that loaded other files than these reload its extension, once
+ * nothing is running. Asked when it connects and with every ping after that.
+ */
+function reloadChangedExtension(ws, hello) {
+  if (hello) ws.extension = hello;
+  const { build, reloadWorks } = ws.extension || {};
+  // An extension from before this check sends no build.
+  if (typeof build !== 'string' || !EXTENSION_BUILD || build === EXTENSION_BUILD) return;
+  if (hello) {
+    const message = reloadWorks
+      ? 'The extension files changed; it reloads itself once no tab is in use'
+      : 'The extension cannot reload itself after an update yet. Turn on Developer mode on chrome://extensions in that browser, then POST /api/reload-extension once';
+    console.log(`\x1b[33m[Bridge] ${message}\x1b[0m`);
+    logActivity('system', { message });
+  }
+  if (!reloadWorks || totalQueueDepth() > 0 || liveTabs().some(tabInFlight)) return;
+  ws.send(JSON.stringify({ type: 'RELOAD_EXTENSION', build: EXTENSION_BUILD, whenIdle: true }));
 }
 
 /* ------------------------------------------------------------------ *
@@ -3427,7 +3464,8 @@ function start() {
 
     if (req.method === 'GET' && (pathname === '/v1/usage' || pathname === '/usage')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(usageRecorder.summary()));
+      // The relay may run on another machine, without this log.
+      res.end(JSON.stringify({ ...usageRecorder.summary(), hydrogen_cycle: hydrogenUsageCycle(readBridgeUsageLog()) }));
       return;
     }
 
@@ -3625,7 +3663,7 @@ function start() {
           pendingDiagWs = null;
           resolveDiag(data.data);
         } else if (data.type === 'BG_PING') {
-          /* keepalive from extension background worker */
+          reloadChangedExtension(ws); // sent every 20 s, also to keep the socket open
         } else if (data.type === 'RESPONSE') {
           const matched = settlePending(
             data.id,
@@ -3645,6 +3683,7 @@ function start() {
         } else if (data.type === 'EXTENSION_BG') {
           controllerSockets.add(ws);
           ws.send(JSON.stringify({ type: 'BG_ACK', port: WS_PORT }));
+          reloadChangedExtension(ws, data);
         } else if ((data.type === 'PROMPT' || data.messages) && !tabsBySocket.has(ws) && !controllerSockets.has(ws)) {
           // Client calling via WebSocket directly (e.g. ws://localhost:8765)
           const wsStarted = Date.now();

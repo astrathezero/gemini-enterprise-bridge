@@ -21,7 +21,6 @@ const {
   HYDROGEN_SOFT_CAP_TOKENS,
   formatBangkokTime,
   freePool,
-  hydrogenUsageCycle,
   isFreeUsageLimitError,
   isModelExhausted,
   nextUtcMidnight,
@@ -30,7 +29,7 @@ const {
   recordPoolExhausted,
   shouldSoftGuardHydrogen
 } = require('../lib/relay');
-const { freeStateFilePath, loadFreeState, writeFreeState, envPositiveNumber, readBridgeUsageLog } = require('../lib/free-state');
+const { freeStateFilePath, loadFreeState, writeFreeState, envPositiveNumber, hydrogenUsage } = require('../lib/free-state');
 
 const HELP = `Usage: npm run free-state -- <command> [options]
 
@@ -57,9 +56,10 @@ Commands:
 Env:
   RELAY_FREE_STATE_FILE  State file path (default:
                          ~/.cache/relay/opencode-free-state.json)
-  BRIDGE_USAGE_LOG       Bridge usage log for the daily Hydrogen soft cap
-                         resetting at 15:00 Bangkok (default: usage.jsonl in the
-                         bridge's state folder; 0/off/false/no/none disables it)
+  BRIDGE_USAGE_LOG       Usage log to count for the daily Hydrogen soft cap
+                         resetting at 15:00 Bangkok (default: ask the bridge, or
+                         usage.jsonl in the state folder when it does not
+                         answer; 0/off/false/no/none disables it)
   RELAY_HYDROGEN_TOKEN_LIMIT  Daily Hydrogen sent-token soft cap resetting
                          at 15:00 Bangkok (default: ${HYDROGEN_SOFT_CAP_TOKENS})
 `;
@@ -67,8 +67,8 @@ Env:
 const VALUE_FLAGS = new Set(['--provider', '--pool', '--scope', '--until', '--reason']);
 const BOOL_FLAGS = new Set(['--json', '--all', '--help', '-h']);
 
-function hydrogenStatus(now = new Date()) {
-  const usage = hydrogenUsageCycle(readBridgeUsageLog(), now);
+async function hydrogenStatus(now = new Date()) {
+  const usage = await hydrogenUsage(null, now);
   const limit = envPositiveNumber('RELAY_HYDROGEN_TOKEN_LIMIT') || HYDROGEN_SOFT_CAP_TOKENS;
   const guard = shouldSoftGuardHydrogen({ sentTokens: usage.sentTokens, limit });
   return {
@@ -133,10 +133,10 @@ function modelLine(entry) {
   return bits.join(', ');
 }
 
-function runStatus(opts) {
+async function runStatus(opts) {
   const file = freeStateFilePath();
   const active = activeFreeExhaustions(loadFreeState(file));
-  const hydrogen = hydrogenStatus(new Date(active.now));
+  const hydrogen = await hydrogenStatus(new Date(active.now));
   if (opts.json) {
     console.log(JSON.stringify({ ...active, hydrogen }, null, 2));
     return 0;
@@ -204,14 +204,14 @@ function exhaustionWindow(state, provider, now) {
   return bits.join(', ');
 }
 
-function runCheck(opts) {
+async function runCheck(opts) {
   const provider = opts.provider;
   if (!provider) throw new Error('check: --provider is required');
   const state = loadFreeState(freeStateFilePath());
   const now = new Date();
   if (!isModelExhausted(state, provider, now)) {
     if (provider === CODER_HYDROGEN) {
-      const hydrogen = hydrogenStatus(now);
+      const hydrogen = await hydrogenStatus(now);
       if (hydrogen.guarded) {
         console.log(
           `EXHAUSTED ${provider}: hydrogen soft cap reached ` +
@@ -246,7 +246,7 @@ function runClear(opts) {
   return 0;
 }
 
-function main(argv) {
+async function main(argv) {
   let opts;
   try {
     opts = parseOptions(argv);
@@ -264,9 +264,9 @@ function main(argv) {
     return 2;
   }
   try {
-    if (command === 'status') return runStatus(opts);
+    if (command === 'status') return await runStatus(opts);
     if (command === 'mark') return runMark(opts);
-    if (command === 'check') return runCheck(opts);
+    if (command === 'check') return await runCheck(opts);
     if (command === 'clear') return runClear(opts);
     console.error(`free-state: unknown command "${command}"\n\n${HELP}`);
     return 2;
@@ -277,7 +277,7 @@ function main(argv) {
 }
 
 if (require.main === module) {
-  process.exit(main(process.argv.slice(2)));
+  main(process.argv.slice(2)).then((code) => process.exit(code));
 }
 
 module.exports = { main };

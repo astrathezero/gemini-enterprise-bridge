@@ -731,6 +731,33 @@ test('when every account is out of quota nothing is sent, and a retry clears the
   });
 });
 
+test('a browser with other extension files reloads them by itself, but only where that is known to work', { timeout: 60000 }, async () => {
+  await withBridge(async ({ port }) => {
+    const background = async (hello) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      const got = [];
+      ws.on('message', (raw) => got.push(JSON.parse(raw)));
+      await new Promise((r, j) => (ws.on('open', r), ws.on('error', j)));
+      ws.send(JSON.stringify({ type: 'EXTENSION_BG', version: 'test', ...hello }));
+      await sleep(80);
+      return { ws, reloads: () => got.filter((m) => m.type === 'RELOAD_EXTENSION') };
+    };
+    const changed = await background({ build: 'old', reloadWorks: true });
+    const [asked] = changed.reloads();
+    assert.equal(asked.whenIdle, true);
+    changed.ws.send(JSON.stringify({ type: 'BG_PING' }));
+    await sleep(80);
+    assert.equal(changed.reloads().length, 2, 'asked again as long as it runs the old files');
+
+    for (const hello of [{ build: asked.build, reloadWorks: true }, { build: 'old', reloadWorks: false }, {}]) {
+      const other = await background(hello);
+      assert.deepEqual(other.reloads(), [], JSON.stringify(hello));
+      other.ws.close();
+    }
+    changed.ws.close();
+  });
+});
+
 test('the extension is reloaded in every browser, and one browser closing leaves the other reachable', { timeout: 60000 }, async () => {
   await withBridge(async ({ port, status }) => {
     const background = async () => {

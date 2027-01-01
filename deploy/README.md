@@ -7,6 +7,7 @@ docker container (gemini-bridge)
 ├── Xvfb + fluxbox          virtual display (:99, 1280x800)
 ├── x11vnc + noVNC          browser-accessible desktop for login    (:6080)
 ├── chromium                loads ../chrome-extension, persistent profile in deploy/chrome-data/
+├── chromium (2nd account)  only with BRIDGE_URLS_2, own login in deploy/chrome-data/account-2/
 └── node /app/cli.js        OpenAI + Anthropic API, WS & PWA        (:8765)
 ```
 
@@ -69,6 +70,32 @@ Once connected, point OpenCode, Paseo, Claude Code, Cursor, or any OpenAI/Anthro
 
 ---
 
+## Two Accounts
+
+Set `BRIDGE_URLS_2` in `deploy/.env` and run `./reset.sh`. A second Chromium opens with its own login, and both connect to the same bridge, which moves new conversations to the other account when one is out of quota.
+
+```env
+BRIDGE_URLS=https://vertexaisearch.cloud.google/
+BRIDGE_URLS_2=https://vertexaisearch.cloud.google/
+```
+
+- Both windows are on the one noVNC desktop, one on top of the other. Pick a window in the bar at the bottom, and sign in to a different account in each.
+- Plan about 8 GB of memory for two accounts with a few tabs each.
+- After a change to `chrome-extension/`, restart both browsers: `docker exec gemini-bridge supervisorctl restart browser browser2`.
+
+## Using It From Another Computer
+
+Open the tunnel on your own computer and leave it running. Every program there then uses `http://localhost:8765` as if the bridge ran on it. Stop a bridge of its own first, since both want port 8765.
+
+```bash
+ssh -N -o ServerAliveInterval=30 -L 8765:127.0.0.1:8765 -L 6080:127.0.0.1:6080 <you>@<server>
+```
+
+- `npm run relay` on your computer counts Hydrogen's daily use on the server's bridge. Leave `BRIDGE_USAGE_LOG` unset on your computer, or that file is counted instead.
+- Attach files by content, not by path: the bridge cannot see your computer's disk.
+
+---
+
 ## Files
 
 | File | Purpose |
@@ -76,9 +103,9 @@ Once connected, point OpenCode, Paseo, Claude Code, Cursor, or any OpenAI/Anthro
 | `Dockerfile` | Node 22 + Chromium + Xvfb + fluxbox + x11vnc + noVNC + supervisor |
 | `docker-compose.yml` | Localhost-bound ports, persistent `chrome-data/` volume, read-only code mounts |
 | `supervisord.conf` | Supervises and auto-restarts Xvfb, fluxbox, x11vnc, noVNC, `cli.js`, and Chromium |
-| `start-browser.sh` | Waits for Xvfb & bridge, clears stale locks, launches Chromium with the extension & `BRIDGE_URLS` |
+| `start-browser.sh` | Waits for Xvfb & bridge, clears stale locks, launches Chromium with the extension & `BRIDGE_URLS` (`BRIDGE_URLS_2` for the second one) |
 | `start-vnc.sh` | Launches `x11vnc` with optional password from `noVNC_PASSWORD` |
-| `.env.example` | Configuration template (`BRIDGE_URLS`, `noVNC_PASSWORD`, ports, bridge env vars) |
+| `.env.example` | Configuration template (`BRIDGE_URLS`, `BRIDGE_URLS_2`, `noVNC_PASSWORD`, ports, bridge env vars) |
 | `reset.sh` | Rebuild & restart (`./reset.sh --clean` also wipes `chrome-data/`) |
 | `test.sh` | End-to-end check (`/api/status` → `/v1/models` → `/v1/chat/completions`) |
 
@@ -91,7 +118,7 @@ Once connected, point OpenCode, Paseo, Claude Code, Cursor, or any OpenAI/Anthro
 docker compose logs -f gemini-bridge
 
 # Check individual service logs inside the container
-docker exec gemini-bridge tail -n 50 /var/log/bridge.log /var/log/browser.log
+docker exec gemini-bridge tail -n 50 /var/log/bridge.log /var/log/browser.log /var/log/browser2.log
 
 # Restart only the bridge server (e.g. after editing cli.js)
 docker exec gemini-bridge supervisorctl restart bridge

@@ -933,6 +933,14 @@ async function reloadWebchatTabs() {
   return tabs.length;
 }
 
+/** A webchat tab that is answering, or holds text the user has not sent yet. */
+async function webchatInUse() {
+  if (bridgeTickTimers.size) return true;
+  const tabs = await safeQueryTabs(WEBCHAT_MATCHES);
+  const states = await Promise.all((tabs || []).map((tab) => pingTabState(tab.id)));
+  return states.some((state) => Boolean(state && (state.busy || state.hasUnsentInput)));
+}
+
 async function handleCommand(message) {
   if (!message || typeof message !== 'object') return;
   if (message.type === 'OPEN_TAB') {
@@ -946,7 +954,9 @@ async function handleCommand(message) {
       await reloadWebchatTabs();
     } catch {}
   } else if (message.type === 'RELOAD_EXTENSION') {
-    await chrome.storage.local.set({ pendingTabReload: true }).catch(() => {});
+    if (message.whenIdle && (await webchatInUse())) return; // the bridge asks again
+    // Without the stored build the bridge would ask for the next reload right away.
+    await chrome.storage.local.set({ pendingTabReload: true, lastTabReloadAt: 0, build: message.build || '' });
     chrome.runtime.reload();
   }
 }
@@ -954,6 +964,7 @@ async function handleCommand(message) {
 async function ensureControlSocket() {
   const { port } = await getSettings();
   const url = `ws://localhost:${port}`;
+  const { build, reloadWorks } = await chrome.storage.local.get({ build: '', reloadWorks: false });
 
   if (controlSocket && (controlSocket.readyState === 0 || controlSocket.readyState === 1)) return;
 
@@ -967,7 +978,7 @@ async function ensureControlSocket() {
 
   controlSocket.onopen = () => {
     controlFailures = 0;
-    controlSocket.send(JSON.stringify({ type: 'EXTENSION_BG', version: chrome.runtime.getManifest().version }));
+    controlSocket.send(JSON.stringify({ type: 'EXTENSION_BG', version: chrome.runtime.getManifest().version, build, reloadWorks }));
     startControlHeartbeat();
   };
 
@@ -1026,7 +1037,8 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.storage.local.get({ pendingTabReload: false }).then(async ({ pendingTabReload }) => {
   if (pendingTabReload) {
-    await chrome.storage.local.set({ pendingTabReload: false });
+    // Chrome switches the extension off when it reloads itself without Developer mode. It came back, so that is on.
+    await chrome.storage.local.set({ pendingTabReload: false, reloadWorks: true });
     await reloadWebchatTabs();
   }
 }).catch(() => {});

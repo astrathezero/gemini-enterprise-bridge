@@ -1261,7 +1261,7 @@ function makeFakeOpencode(dir, lines) {
   return bin;
 }
 
-function startFakeBridge(t, quota = undefined) {
+function startFakeBridge(t, quota = undefined, hydrogenCycle = undefined) {
   const server = http.createServer((req, res) => {
     if (req.url === '/api/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1271,6 +1271,9 @@ function startFakeBridge(t, quota = undefined) {
         tabs: [{ platform: 'Gemini Enterprise', model: 'Gemini Enterprise', url: 'https://vertexaisearch.cloud.google/x/home' }],
         quota
       }));
+    } else if (req.url === '/v1/usage' && hydrogenCycle) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ hydrogen_cycle: hydrogenCycle }));
     } else {
       res.writeHead(404);
       res.end('{}');
@@ -2265,6 +2268,42 @@ test('integration: relay skips Hydrogen at the daily 15:00 Bangkok soft cap and 
     'Hydrogen skipped at the cap, Paid Go DeepSeek next'
   );
   assert.ok(!calls.some((a) => a.includes(HYDROGEN)), 'Hydrogen never passed to paseo at the cap');
+});
+
+test('integration: relay counts Hydrogen use on the bridge, which may keep its log on another machine', async (t) => {
+  const { dir, fakeBin, callsFile, stateFile } = makeTempRepo(t);
+  const bridge = await startFakeBridge(t, undefined, { sentTokens: 600000, requests: 7 });
+  const r = await runRelay({
+    args: ['add the implemented file', '--cwd', dir, '--bridge', bridge, '--yes'],
+    cwd: dir, fakeBin, callsFile, stateFile,
+    env: { BRIDGE_USAGE_LOG: '', BRIDGE_STATE_DIR: dir, FAKE_PASEO_FAIL_CODER_RUNS: '1' }
+  });
+  assert.equal(r.code, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stdout + r.stderr, /hydrogen soft cap reached: 600000 sent tokens/);
+  assert.ok(!readCalls(callsFile).some((a) => a[0] === 'run' && a.includes(HYDROGEN)));
+});
+
+test('integration: the bridge reports the Hydrogen use of its own log', async (t) => {
+  const { dir } = makeTempRepo(t);
+  const port = await new Promise((resolve) => {
+    const probe = http.createServer().listen(0, '127.0.0.1', () => {
+      const free = probe.address().port;
+      probe.close(() => resolve(free));
+    });
+  });
+  const usageFile = path.join(dir, 'server-usage.jsonl');
+  seedHydrogenUsage(usageFile, 1234, new Date().toISOString());
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'cli.js'), '--no-repl'], {
+    env: { ...process.env, PORT: String(port), BRIDGE_HOST: '127.0.0.1', BRIDGE_STATE_DIR: dir, BRIDGE_USAGE_LOG: usageFile },
+    stdio: 'ignore'
+  });
+  t.after(() => child.kill('SIGKILL'));
+  let usage = null;
+  for (let i = 0; i < 100 && !usage; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    usage = await fetch(`http://127.0.0.1:${port}/v1/usage`).then((r) => r.json()).catch(() => null);
+  }
+  assert.deepEqual(usage && usage.hydrogen_cycle, { sentTokens: 1234, requests: 1 });
 });
 
 test('integration: explicit --coder Hydrogen bypasses the daily 15:00 Bangkok soft cap and an earlier quota mark', async (t) => {
