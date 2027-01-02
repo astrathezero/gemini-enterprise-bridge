@@ -7,7 +7,7 @@
 | Branch | `feat/media-gateway` |
 | Worktree | `<projects-dir>/CoderBhoid-gemini-bridge-media-gateway` |
 | Base commit | `main` ที่ `b4fcfbc` |
-| Main checkout | `<projects-dir>/CoderBhoid-gemini-bridge` (ไม่แก้ไข) |
+| Main checkout | `<projects-dir>/astra_gemini-web-bridge` (ไม่แก้ไข) |
 | ไฟล์ที่เพิ่มในขั้นวางแผนนี้ | `docs/MEDIA_GATEWAY_PLAN.md` เท่านั้น |
 | Worker project | `google_flow_video` (`flow_automate.py`, `refresh_sessions.py`, profile เดิม) |
 
@@ -19,12 +19,12 @@
 
 ### 1.1 Branch และ Worktree ที่แยกออกจากกัน
 
-งาน Media Gateway ถูกแยกออกเป็น worktree อิสระเพื่อไม่ให้ปนกับงาน Chat/Coding ของ `CoderBhoid-gemini-bridge`:
+งาน Media Gateway ถูกแยกออกเป็น worktree อิสระเพื่อไม่ให้ปนกับงาน Chat/Coding ของ `astra_gemini-web-bridge`:
 
 - Branch: `feat/media-gateway`
 - Worktree: `<projects-dir>/CoderBhoid-gemini-bridge-media-gateway`
 - สร้างจาก `main` commit `b4fcfbc`
-- Main checkout: `<projects-dir>/CoderBhoid-gemini-bridge` ถูกคงสภาพเดิมและไม่ถูกแก้ไข
+- Main checkout: `<projects-dir>/astra_gemini-web-bridge` ถูกคงสภาพเดิมและไม่ถูกแก้ไข
 - การแก้โค้ด การทดสอบ และการ review ทั้งหมดใน Phase 1B–1C ให้ทำใน worktree นี้เท่านั้น
 - ขั้นวางแผนนี้เพิ่มเฉพาะ `docs/MEDIA_GATEWAY_PLAN.md` ใน worktree ดังกล่าว
 
@@ -32,7 +32,7 @@
 
 | กลุ่ม Endpoint | ตัวอย่าง Endpoint | เส้นทางประมวลผล | Quota ที่ใช้ |
 |---|---|---|---|
-| Chat / Coding | `POST /v1/chat/completions`, `POST /v1/messages` | Chat tab pool / routing เดิมของ `CoderBhoid-gemini-bridge` | Compute quota ของ Chat |
+| Chat / Coding | `POST /v1/chat/completions`, `POST /v1/messages` | Chat tab pool / routing เดิมของ `astra_gemini-web-bridge` | Compute quota ของ Chat |
 | Media Generation | `POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/videos/generations` (Phase 3), `GET /v1/media/models`, `GET /v1/media/quota` | Media Router แยกต่างหาก → Patchright Worker | Image pool / Video credit / Media compute แยกตาม platform |
 
 กฎที่ต้องบังคับใช้ตลอดโครงการ:
@@ -202,7 +202,7 @@ Profiles เป็น Patchright persistent profiles 6 รายการใน 
 
 ---
 
-## 4. System Architecture (Extending CoderBhoid-gemini-bridge + google_flow_video)
+## 4. System Architecture (Extending astra_gemini-web-bridge + google_flow_video)
 
 ### 4.1 End-to-End Architecture Diagram
 
@@ -215,7 +215,7 @@ Profiles เป็น Patchright persistent profiles 6 รายการใน 
                 │ /v1/messages                      │ /v1/images/edits
                 ▼                                   ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ CoderBhoid-gemini-bridge (Node.js, cli.js) — worktree feat/media-gateway   │
+│ astra_gemini-web-bridge (Node.js, cli.js) — worktree feat/media-gateway    │
 │                                                                            │
 │  Chat/Coding endpoints ──► existing chat stack (ไม่แก้ routing เดิม)        │
 │                                                                            │
@@ -1037,7 +1037,7 @@ Response (`202 Accepted`):
 - Smoke test 1 ภาพต่อ model/plan ที่เลือก (เช่น Free profile สำหรับ 1K และ NB2.1) ตรวจว่า 0 Flow credits ถูกใช้ และไม่มีการกด Approve
 - Login flow: profile `needs_login` เปิด headed ได้, ปล่อย lock ถูกต้อง, ตรวจ plan/session หลังปิดได้
 
-### 7.2 Phase 1B — Local Quota Ledger & Smart Router (`CoderBhoid-gemini-bridge`, branch `feat/media-gateway`)
+### 7.2 Phase 1B — Local Quota Ledger & Smart Router (`astra_gemini-web-bridge`, branch `feat/media-gateway`)
 
 **เป้าหมาย:** routing/quota logic ทำงานได้โดยไม่แตะ browser จริงใน unit tests
 

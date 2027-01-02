@@ -6,6 +6,17 @@ The one file to read first, for people and AI agents. It says what is where and 
 
 A local Node server (`cli.js`, port 8765) that makes signed-in webchat tabs (Gemini Enterprise, Gemini, ChatGPT, Claude, AI Pass) usable as an OpenAI and Anthropic API. A Chrome extension types the prompt into the tab and reads the answer. On top of that: a media gateway (images, video), a control panel, and `relay`, where one model plans and another writes the code.
 
+## Two repos, two services
+
+| Repo | What it is | Service |
+|---|---|---|
+| This repo (local folder `astra_gemini-web-bridge`, renamed from `CoderBhoid-gemini-bridge`; origin `astrathezero/gemini-enterprise-bridge`) | Node bridge on `127.0.0.1:8765`. Serves the OpenAI and Anthropic chat APIs from signed-in webchat tabs via the Chrome extension, and hosts the media gateway routes, control panel, `relay` and free-state tooling. For image and video generation it calls the Media Worker over HTTP at `127.0.0.1:3199`; it runs no Python or browser automation itself. | LaunchAgent `com.gemini-bridge` |
+| Sibling repo `google_flow_video` (origin `astrathezero/google_flow_video`) | Python Media Worker on `127.0.0.1:3199`. It alone drives Google Flow and Gemini Web in real Chrome, and owns profiles, pacing, `flow_lock` and unusual activity holds. Managed only from that folder with `npm run service:status`, `npm run service:restart`, `npm run service:logs` and `npm test`. | LaunchAgent `com.gemini-bridge.media-worker` |
+
+- A change belongs to exactly one repo. Never commit across repos.
+- Restart only the service whose code changed.
+- The folder rename changes only the local folder path, not the GitHub repo name, not the npm package name `gemini-bridge`, not the service label `com.gemini-bridge`, and not any port.
+
 ## Where to read more
 
 | Question | File |
@@ -71,11 +82,13 @@ npm test                                   # everything, a few minutes
 node --test test/redact.test.js            # one file
 PORT=28899 BRIDGE_STATE_DIR="$(mktemp -d)" BRIDGE_USAGE_LOG=off node cli.js --no-repl   # a second bridge to try changes on
 npm run service:restart                    # the live bridge takes the new code, and browsers reload the extension
+# Media Worker (127.0.0.1:3199) is not here: run its commands in ../google_flow_video
 ```
 
 ## Rules
 
 - **The live bridge on port 8765 runs from this folder.** Try changes on another free port. Restart it only when the user agrees: running work is lost.
+- **The Python Media Worker (`127.0.0.1:3199`) is not in this repo.** It lives at `../google_flow_video`; see "Two repos, two services" above.
 - **Whatever is hidden must come back exactly.** After a change to masking, write a file through it and compare every byte.
 - **A policy block never ends the work.** It retries, then goes on with another model.
 - **Never reload the extension in a browser without Developer mode.** Chrome switches it off instead.
