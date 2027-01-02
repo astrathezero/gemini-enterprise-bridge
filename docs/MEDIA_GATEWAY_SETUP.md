@@ -134,14 +134,14 @@ export FLOW_VIDEO_DIR=/path/to/google_flow_video
 export FLOW_VIDEO_PYTHON=/path/to/google_flow_video/.venv/bin/python
 ```
 
-> script `npm run media:worker` ใน repo นี้ใช้ค่าเริ่มต้น
-> `$HOME/.google_flow_video/.venv/bin/python` และ `../google_flow_video/scripts/media_worker.py`
-> หากโครงสร้างเครื่องของคุณต่างจากนั้น ให้ตั้ง `MEDIA_WORKER_PYTHON` และ/หรือ `MEDIA_WORKER_DIR`
-> ให้ชี้ไปยัง path จริงแทน เช่น:
+> Media Worker ถูกจัดการจาก repo คู่ `google_flow_video` เท่านั้น (`npm run service:status`,
+> `npm run service:restart`, `npm run service:logs`) — ไม่ได้เริ่มจาก repo นี้ หากต้องใช้ที่อยู่หรือ
+> path อื่น ให้Override ผ่าน environment variables แทน เช่น:
 >
 > ```bash
-> export MEDIA_WORKER_PYTHON="$FLOW_VIDEO_PYTHON"
-> export MEDIA_WORKER_DIR="$FLOW_VIDEO_DIR"
+> export BRIDGE_MEDIA_WORKER_URL=http://127.0.0.1:3199
+> export FLOW_VIDEO_DIR=/path/to/google_flow_video
+> export FLOW_VIDEO_PYTHON=/path/to/google_flow_video/.venv/bin/python
 > ```
 
 ### ขั้นตอนที่ 4 — เริ่ม Worker และ Bridge
@@ -149,9 +149,10 @@ export FLOW_VIDEO_PYTHON=/path/to/google_flow_video/.venv/bin/python
 เปิด **2 terminal แยกกัน** (หรือใช้ service อัตโนมัติในขั้นตอนที่ 6):
 
 ```bash
-# Terminal ที่ 1 — Media Worker (Python, พอร์ต 3199)
-cd /path/to/gemini-enterprise-bridge
-npm run media:worker
+# Terminal ที่ 1 — Media Worker (Python, พอร์ต 3199) จัดการจาก repo คู่ google_flow_video เท่านั้น
+cd /path/to/google_flow_video
+npm run service:status
+npm run service:restart   # ถ้ายังไม่ได้เริ่ม worker
 # ตรวจสุขภาพ worker:
 curl -s http://127.0.0.1:3199/health
 ```
@@ -168,6 +169,7 @@ curl -s http://127.0.0.1:8765/v1/media/quota
 ```
 
 ถ้า bridge ตอบและ worker ตอบ แปลว่าติดตั้งพื้นฐานสำเร็จ — ขั้นตอนถัดไปคือ login บัญชี Google ให้แต่ละ profile
+(ถ้า worker ไม่ได้ทำงาน bridge ยังตอบ chat บน 8765 ได้ตามปกติ และ media จะตอบ `worker_unavailable`)
 
 ### ขั้นตอนที่ 5 — Login Google Profiles และ Sync Quota
 
@@ -691,8 +693,9 @@ node cli.js --media-quota
   BRIDGE_MEDIA_WORKER_URL=http://127.0.0.1:3199
   FLOW_VIDEO_DIR=/path/to/google_flow_video
   FLOW_VIDEO_PYTHON=/path/to/google_flow_video/.venv/bin/python
-- เริ่ม Media Worker ด้วย npm run media:worker (พอร์ต 3199, loopback เท่านั้น)
-  และ Bridge ด้วย node cli.js --port 8765 (พอร์ต 8765)
+- จัดการ Media Worker จาก repo คู่ google_flow_video เท่านั้น ด้วย npm run service:status
+  และ npm run service:restart (พอร์ต 3199, loopback เท่านั้น) — ห้ามเริ่ม worker จาก repo นี้
+  และเริ่ม Bridge ด้วย node cli.js --port 8765 (พอร์ต 8765)
   ห้ามผูก worker เป็น 0.0.0.0 เด็ดขาด
 
 ขั้นตอน login:
@@ -792,7 +795,7 @@ http://127.0.0.1:8765 เป็นตัวสร้างเสมอ ห้า
 | PWA แสดง `waiting for tab` | **ปกติ** เมื่อไม่มี Chrome chat tab ต่ออยู่ (โหมด tab ของ Gemini Bridge ยังไม่เปิด) — ไม่เกี่ยวกับ Media Gateway | ไม่ต้องทำอะไร แท็บ **Media Quota** ยังใช้งานและ sync โควตาได้ตามปกติ ถ้าจะใช้ chat ให้เปิด tab ของ webchat ที่รองรับตามคู่มือหลักของ repo |
 | Profile ขึ้น `needs_login` | Session ของ profile นั้นหมดอายุหรือไม่เคย login | รัน `node cli.js --media-login --profile <profile_name>` แล้ว login ที่ `flow.google.com` และ `gemini.google.com/app` ให้ครบทั้งสองหน้า หรือกดปุ่ม **Login** ในแท็บ Media Quota ของ PWA (`http://localhost:8765/`) |
 | ผลภาพจาก Gemini Web เป็น `864x1152` ทั้งที่สั่ง 2K | **พฤติกรรมที่คาดไว้** ในโหมด Auto/Fast (low-compute) ของ Gemini Web ไม่ได้ให้ขนาด 2K แท้ | เปลี่ยน model เป็น `flow/nano-banana-3-2k` เพื่อได้ JPEG ขนาดแท้ `2048x2048` บนแผน Plus/Pro/Ultra (ไม่แตะ profile Free) |
-| `connection refused` ที่พอร์ต 3199 | Media Worker ไม่ได้ทำงาน (service ตาย, ยังไม่ start, หรือ path ในคำสั่งผิด) | ตรวจว่า worker ขึ้นอยู่: `curl -s http://127.0.0.1:3199/health` ถ้าไม่ตอบ ให้เริ่มด้วย `npm run media:worker` (เครื่องส่วนตัว) หรือ `sudo systemctl restart gemini-media-worker` (server) แล้วดู log ของ service นั้น |
+| `connection refused` ที่พอร์ต 3199 หรือ media ตอบ `worker_unavailable` | Media Worker ไม่ได้ทำงาน (service ตาย, ยังไม่ start, หรือ path ในคำสั่งผิด) — chat บน 8765 ยังใช้งานได้ปกติ | ตรวจว่า worker ขึ้นอยู่: `curl -s http://127.0.0.1:3199/health` ถ้าไม่ตอบ ให้จัดการ worker จาก repo คู่ `google_flow_video` เท่านั้นด้วย `npm run service:status`, `npm run service:restart`, `npm run service:logs` (หรือ `sudo systemctl restart gemini-media-worker` บน server) แล้วดู log ของ service นั้น — ถ้าใช้พอร์ต/ที่อยู่อื่น ให้แก้ `BRIDGE_MEDIA_WORKER_URL` |
 | Bridge เรียก media แล้วได้ error เกี่ยวกับ quota ทั้งที่ profile มีโควตา | โควตาใน ledger ไม่สด หรือ session เพิ่ง login ใหม่ | สั่ง `curl -X POST http://127.0.0.1:8765/v1/media/probe` เพื่อ sync ใหม่ แล้วตรวจ `GET /v1/media/quota` อีกครั้ง |
 | วิดีโอ poll แล้วไม่จบสักที | งานยังอยู่ในคิวฝั่ง Google Flow หรือ job หมดเวลา | poll `GET /v1/videos/:id` ต่อเป็นระยะ ถ้านานผิดปกติให้ดูสถานะ/โควตา แล้วสั่งสร้างใหม่ — อย่าสมมติว่าเสร็จเอง |
 

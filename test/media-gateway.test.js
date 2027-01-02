@@ -686,6 +686,63 @@ test('createHttpWorkerClient rejects non-loopback URLs and exposes the worker me
   assert.equal(typeof client.login, 'function');
 });
 
+test('worker client rejects health and generate with worker_unavailable when the loopback port is closed', async () => {
+  const server = http.createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+
+  const client = createHttpWorkerClient({ baseUrl: `http://127.0.0.1:${port}`, timeoutMs: 2000 });
+  for (const call of [
+    () => client.health(),
+    () => client.generate({ model: 'flow/nano-banana-3', prompt: 'test' })
+  ]) {
+    await assert.rejects(
+      call,
+      (err) =>
+        err instanceof MediaGatewayError && err.status === 502 && err.code === 'worker_unavailable'
+    );
+  }
+});
+
+test('constructing the media router and worker client performs zero worker calls until a job is requested', async (t) => {
+  const { ledger } = makeLedger(t);
+  syncSixProfileScenario(ledger);
+
+  const calls = [];
+  const countingClient = {
+    health: async () => {
+      calls.push('health');
+      return { ok: true };
+    },
+    probe: async () => {
+      calls.push('probe');
+      return {};
+    },
+    generate: async () => {
+      calls.push('generate');
+      return { job_id: 'job_test_lazy', data: [] };
+    },
+    generateVideo: async () => {
+      calls.push('generateVideo');
+      return { job_id: 'vid_test_lazy' };
+    },
+    login: async () => {
+      calls.push('login');
+      return {};
+    }
+  };
+
+  const router = new MediaRouter({ ledger, workerClient: countingClient });
+  const httpClient = createHttpWorkerClient({ baseUrl: 'http://127.0.0.1:3199', timeoutMs: 1000 });
+  assert.equal(typeof httpClient.generate, 'function');
+  assert.deepEqual(calls, [], 'constructing the router and client must not call the worker');
+
+  const result = await router.generate({ model: 'flow/nano-banana-3', prompt: 'test' }, NOW);
+  assert.equal(result.job_id, 'job_test_lazy');
+  assert.deepEqual(calls, ['generate'], 'only a requested media job calls the worker');
+});
+
 test('syncProbeResults reads nested flow.credits and flow.reset_info from media_quota_probe.py shape', (t) => {
   const { ledger } = makeLedger(t);
   ledger.syncProbeResults(

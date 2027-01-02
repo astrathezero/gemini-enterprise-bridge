@@ -15,6 +15,7 @@ A local Node server (`cli.js`, port 8765) that makes signed-in webchat tabs (Gem
 
 - A change belongs to exactly one repo. Never commit across repos.
 - Restart only the service whose code changed.
+- Independence contract: each repo starts, stops and restarts on its own commands. Neither repo spawns, reads files of, or requires the other at startup; the only coupling is optional loopback HTTP calls when a feature needs the peer (`BRIDGE_MEDIA_WORKER_URL`, default `http://127.0.0.1:3199`). With the worker stopped, chat on 8765 is unaffected and media endpoints return `worker_unavailable`; with the bridge stopped, the worker still serves its own port.
 - The folder rename changes only the local folder path, not the GitHub repo name, not the npm package name `gemini-bridge`, not the service label `com.gemini-bridge`, and not any port.
 
 ## Where to read more
